@@ -64,6 +64,7 @@ fn setup_app_with_cache(plan_cache: PlanCache) -> axum::Router {
         stellar_submit: inheritx_backend::stellar_submit::StellarSubmitClient::new(
             "https://horizon-testnet.stellar.org".to_string(),
         ),
+        lending: None,
     });
     create_router(state)
 }
@@ -602,6 +603,7 @@ async fn test_health_endpoint_without_db_yields_service_unavailable() {
         stellar_submit: inheritx_backend::stellar_submit::StellarSubmitClient::new(
             "https://horizon-testnet.stellar.org".to_string(),
         ),
+        lending: None,
     });
     let app = create_router(state);
 
@@ -659,6 +661,7 @@ async fn test_get_current_rate_cached() {
         stellar_submit: inheritx_backend::stellar_submit::StellarSubmitClient::new(
             "https://horizon-testnet.stellar.org".to_string(),
         ),
+        lending: None,
     });
 
     state.apy_cache.insert("USDC".to_string(), 300);
