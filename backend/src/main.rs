@@ -53,6 +53,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Optional read-replica pool for read-only analytics queries (Issue #1124).
+    let read_pool = match DbManager::create_read_pool(
+        &config.database_url,
+        config.read_database_url.as_deref(),
+    )
+    .await
+    {
+        Ok(pool) => Some(pool),
+        Err(e) => {
+            warn!(
+                "Failed to connect to read replica ({:?}); read-only queries will use the primary",
+                e
+            );
+            None
+        }
+    };
+
     if config.kyc_webhook_secret.is_none() {
         warn!("KYC_WEBHOOK_SECRET is not set — /api/kyc/webhook will reject all requests with 503");
     }
@@ -96,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.anchor_api_url.clone(),
         )),
         db_pool: db_pool.clone(),
+        read_pool,
         kyc_webhook_secret: config.kyc_webhook_secret.clone(),
         apy_config: inheritx_backend::yield_calculator::ApyConfig::from_env(),
         plan_cache: plan_cache.clone(),
@@ -142,6 +160,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     inheritx_backend::loan_lifecycle::LoanLiquidationWatchdogService::spawn(
         state.clone(),
         inheritx_backend::loan_lifecycle::LoanLiquidationWatchdogConfig::from_env(),
+        shutdown_rx.clone(),
+    );
+
+    // Start KYC expiry poller service (Issue #1120)
+    inheritx_backend::kyc_expiry::KycExpiryPollerService::spawn(
+        db_pool.clone(),
+        std::time::Duration::from_secs(86_400),
         shutdown_rx.clone(),
     );
 

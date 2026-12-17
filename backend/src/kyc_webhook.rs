@@ -198,6 +198,19 @@ pub async fn kyc_webhook_handler(
     .execute(&state.db_pool)
     .await;
 
+    if kyc_status_str == "approved" {
+        let _ = sqlx::query(
+            r#"
+            UPDATE kyc_records
+            SET status = 'approved', expires_at = NOW() + INTERVAL '365 days'
+            WHERE wallet_address = $1
+            "#,
+        )
+        .bind(&payload.wallet_address)
+        .execute(&state.db_pool)
+        .await;
+    }
+
     let (success, error_message) = match update_result {
         Ok(_) => {
             info!(
