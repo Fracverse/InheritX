@@ -223,6 +223,54 @@ export function CreateInheritancePlanPanel() {
     }
   };
 
+  const CSV_HEADER = "name,address,allocation_bps,email\n";
+
+  const downloadCsvTemplate = () => {
+    const blob = new Blob([CSV_HEADER + "Alice Smith,GBZA...EXAMPLE1,5000,alice@example.com\n"], {
+      type: "text/csv",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "inheritx-beneficiaries-template.csv";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const importBeneficiariesCsv = () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv";
+    input.onchange = (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const text = ev.target?.result as string;
+        const lines = text.split("\n").filter(Boolean);
+        if (lines.length === 0) return;
+        // Skip header row
+        const dataLines = lines.slice(1);
+        const imported = dataLines.map((line) => {
+          const [name, address, allocationBps, email] = line.split(",");
+          return {
+            ...DEFAULT_BENEFICIARY_DRAFT,
+            name: (name || "").trim(),
+            address: (address || "").trim(),
+            allocationBps: Number.parseInt(allocationBps || "0", 10) || 0,
+            email: (email || "").trim(),
+            claimCode: generateClaimCode(),
+          };
+        });
+        setBeneficiaries(imported);
+      };
+      reader.readAsText(file);
+    };
+    input.click();
+  };
+
   const showErrors = touched || status === "error";
 
   return (
@@ -334,16 +382,25 @@ export function CreateInheritancePlanPanel() {
               </AnimatePresence>
             </div>
 
-            <button
-              type="button"
-              onClick={addBeneficiary}
-              className="flex items-center gap-2 text-sm text-[#33C5E0] hover:text-cyan-300 transition-colors"
-            >
-              <Plus size={15} />
-              Add beneficiary
-            </button>
+              <button
+                type="button"
+                onClick={addBeneficiary}
+                className="flex items-center gap-2 text-sm text-[#33C5E0] hover:text-cyan-300 transition-colors"
+              >
+                <Plus size={15} />
+                Add beneficiary
+              </button>
 
-            {showErrors && totalError && (
+              <button
+                type="button"
+                onClick={importBeneficiariesCsv}
+                className="flex items-center gap-2 text-sm text-[#92A5A8] hover:text-slate-300 transition-colors border border-[#2A3338] rounded-lg px-3 py-1.5 hover:bg-[#1a2333]"
+              >
+                <span className="text-xs">↓</span>
+                Import Beneficiaries CSV
+              </button>
+
+              {showErrors && totalError && (
               <p className="text-xs text-[#F56565]">{totalError}</p>
             )}
           </section>

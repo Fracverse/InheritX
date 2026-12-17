@@ -196,6 +196,14 @@ export class AdminAPI {
       reason,
     });
   }
+
+  /**
+   * Update yield calculator base APY basis points for supported assets
+   * (Issue #1092).
+   */
+  async updateYieldRates(payload: { rates: { asset: string; yieldRateBps: number }[] }): Promise<any> {
+    return apiClient.post("/api/admin/yield/rates", payload);
+  }
 }
 
 export const adminAPI = new AdminAPI();

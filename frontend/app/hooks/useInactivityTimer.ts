@@ -23,6 +23,26 @@ interface UseInactivityTimerOptions {
   warningThresholdHours?: number;
 }
 
+const OFFLINE_PINGS_KEY = "inheritx:offline_pings";
+
+function getOfflinePings(): Array<{ planId: string; timestamp: number }> {
+  if (typeof window === "undefined") return [];
+  try {
+    return JSON.parse(localStorage.getItem(OFFLINE_PINGS_KEY) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveOfflinePings(pings: Array<{ planId: string; timestamp: number }>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(OFFLINE_PINGS_KEY, JSON.stringify(pings));
+  } catch {
+    // localStorage unavailable
+  }
+}
+
 /**
  * Calculate time remaining from timestamps
  */
@@ -169,6 +189,11 @@ export function useInactivityTimer(options: UseInactivityTimerOptions) {
         return updated;
       } catch (err) {
         const error = err instanceof Error ? err : new Error("Keep-alive ping failed");
+        // Persist the ping locally so it can be retried once the network is
+        // back (offline queue fallback per Issue #1066).
+        const offline = getOfflinePings();
+        offline.push({ planId, timestamp: Date.now() });
+        saveOfflinePings(offline);
         setError(error);
         throw error;
       }
@@ -179,6 +204,27 @@ export function useInactivityTimer(options: UseInactivityTimerOptions) {
   const refetch = useCallback(async () => {
     await fetchInactivityStatus();
   }, [fetchInactivityStatus]);
+
+  // Retry any offline-persisted pings when the browser comes back online
+  // (Issue #1066 offline-queue sync on reconnection).
+  useEffect(() => {
+    if (!enabled) return;
+    const handleOnline = async () => {
+      const offline = getOfflinePings().filter((o) => o.planId === planId);
+      for (const _ of offline) {
+        try {
+          await ping();
+        } catch {
+          // Still offline; stop retrying until next online event.
+          break;
+        }
+      }
+      // Remove consumed entries for this plan.
+      saveOfflinePings(getOfflinePings().filter((o) => o.planId !== planId));
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [enabled, planId, ping]);
 
   return {
     timerState,

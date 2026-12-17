@@ -6,6 +6,7 @@ import { AdminAuthProvider } from "@/context/AdminAuthContext";
 import { KYCProvider } from "@/context/KYCContext";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { WalletModal } from "@/components/WalletModal";
+import { LegalDisclaimerModal } from "@/components/LegalDisclaimerModal";
 
 import {
   OrganizationStructuredData,
@@ -117,6 +118,7 @@ export default function RootLayout({
               <KYCProvider>
                 <main className="">{children}</main>
                 <WalletModal />
+                <LegalDisclaimerModal />
               </KYCProvider>
             </WalletProvider>
           </AdminAuthProvider>

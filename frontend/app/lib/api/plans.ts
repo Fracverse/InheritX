@@ -327,6 +327,23 @@ export class PlansAPI {
     }
     return response as Plan[];
   }
+
+  /**
+   * Get deposit vault address and unique plan memo for cross-chain deposits
+   * (Issue #1068).
+   */
+  async getDepositAddress(planId: string): Promise<{
+    deposit_address: string;
+    memo: string;
+    memo_type: string;
+  }> {
+    const response = await apiClient.get<ApiResponse<{
+      deposit_address: string;
+      memo: string;
+      memo_type: string;
+    }>>(`/api/plans/${planId}/deposit-address`);
+    return response.data!;
+  }
 }
 
 export const plansAPI = new PlansAPI();

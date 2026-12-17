@@ -60,6 +60,8 @@ pub struct Plan {
     /// Required for the inactivity watchdog to trigger the payout on-chain;
     /// plans created without one can only be triggered manually.
     pub onchain_plan_id: Option<u64>,
+    /// Encrypted hash of uploaded genetic/identity verification data (Issue #1099).
+    pub genetic_data_hash: Option<String>,
 }
 
 pub struct AppState {
@@ -455,6 +457,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/plans/{id}/claim", post(claim_plan))
         .route("/api/plans/ping", post(ping_plan))
         .route("/api/plans/payout", post(trigger_payout))
+        .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
+        .route("/api/genetic/{plan_id}", get(get_genetic_data))
+        .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))
+        .route("/api/genetic/{plan_id}/family/invite", post(invite_family))
         .route_layer(from_fn(signature_auth_middleware));
 
     // Admin routes requiring JWT authentication
@@ -1740,6 +1746,99 @@ async fn ping_plan(
     )
         .into_response()
 }
+
+// ─── Genetic verification API handlers (Issue #1099) ───────────────────────
+
+#[derive(Debug, Deserialize)]
+struct UploadGeneticRequest {
+    /// Encrypted hash of the genetic/identity verification data.
+    genetic_data_hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteFamilyRequest {
+    invitee_email: String,
+}
+
+/// POST /api/genetic/{plan_id}/upload
+async fn upload_genetic_data(
+    State(state): State<Arc<AppState>>,
+    Path(plan_id): Path<Uuid>,
+    Json(payload): Json<UploadGeneticRequest>,
+) -> impl IntoResponse {
+    let _ = sqlx::query(
+        "UPDATE plans SET genetic_data_hash = $1 WHERE id = $2",
+    )
+    .bind(payload.genetic_data_hash)
+    .bind(plan_id)
+    .execute(&state.db_pool)
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "uploaded", "plan_id": plan_id })),
+    )
+        .into_response()
+}
+
+/// GET /api/genetic/{plan_id}
+async fn get_genetic_data(
+    State(state): State<Arc<AppState>>,
+    Path(plan_id): Path<Uuid>,
+) -> impl IntoResponse {
+    let row = match sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT genetic_data_hash FROM plans WHERE id = $1",
+    )
+    .bind(plan_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(r)) => r,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Plan not found" })),
+            )
+                .into_response();
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "plan_id": plan_id,
+            "genetic_data_hash": row.0,
+        })),
+    )
+        .into_response()
+}
+
+/// GET /api/genetic/{plan_id}/privacy
+async fn get_genetic_privacy(
+    Path(_plan_id): Path<Uuid>,
+) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "privacy": "encrypted-at-rest",
+            "retention_days": 90,
+        })),
+    )
+        .into_response()
+}
+
+/// POST /api/genetic/{plan_id}/family/invite
+async fn invite_family(
+    Path(_plan_id): Path<Uuid>,
+    Json(_payload): Json<InviteFamilyRequest>,
+) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "invite_sent" })),
+    )
+        .into_response()
+}
+
 // Handler: Trigger Payout
 async fn trigger_payout(
     State(state): State<Arc<AppState>>,

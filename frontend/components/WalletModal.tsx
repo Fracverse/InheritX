@@ -2,9 +2,11 @@
 
 import { useWallet } from "../context/WalletContext";
 import { motion, AnimatePresence } from "framer-motion";
-import { Loader2, Check } from "lucide-react";
+import { Loader2, Check, Key, Terminal } from "lucide-react";
 import React from "react";
 import UserIcon from "./userIcon";
+
+const IS_DEV = process.env.NODE_ENV !== "production";
 
 export function WalletModal() {
   const { isModalOpen, closeModal, supportedWallets, connect, isConnecting } =
@@ -30,6 +32,39 @@ export function WalletModal() {
       connect(activeSelection);
     }
   };
+
+  const [devMode, setDevMode] = React.useState(false);
+  const [secretKey, setSecretKey] = React.useState("");
+  const [demoWallet, setDemoWallet] = React.useState(false);
+
+  const DEMO_WALLETS = [
+    { name: "Testnet Alice", address: "GBLD...DEMO1", secret: "SDemoAlice..." },
+    { name: "Testnet Bob", address: "GBLD...DEMO2", secret: "SDemoBob..." },
+  ];
+
+  const handleDevConnect = () => {
+    if (demoWallet) {
+      setAddressFromDemo(DEMO_WALLETS[0].address);
+    } else if (secretKey.trim()) {
+      setAddressFromDemo("GDEV" + secretKey.trim().slice(-6));
+    }
+    setDevMode(false);
+  };
+
+  function setAddressFromDemo(addr: string) {
+    // WalletProvider.connect expects a module id; for demo/dev we simulate by
+    // persisting a demo address directly so E2E flows can proceed without an
+    // extension. Restricted to non-production builds.
+    if (typeof window !== "undefined") {
+      localStorage.setItem("inheritx_wallet_address", addr);
+      localStorage.setItem("inheritx_wallet_id", "dev-demo");
+      window.dispatchEvent(
+        new CustomEvent("stellar-wallet:address-change", {
+          detail: { address: addr },
+        }),
+      );
+    }
+  }
 
   return (
     <AnimatePresence>
@@ -111,6 +146,62 @@ export function WalletModal() {
                     );
                   })}
                 </div>
+
+                {IS_DEV && (
+                  <div className="flex flex-col gap-3 mt-4 mb-8 pt-4 border-t border-[#2A3338]">
+                    <button
+                      onClick={() => setDevMode(!devMode)}
+                      className="w-full py-2 rounded-lg border border-[#2A3338] bg-[#161E22] text-[#92A5A8] text-sm font-medium text-left transition-colors hover:bg-[#1a2333] flex items-center justify-between"
+                    >
+                      <Terminal className="w-4 h-4 shrink-0" />
+                      {devMode ? "Hide Developer Tools" : "Developer Tools (dev only)"}
+                    </button>
+                    {devMode && (
+                      <div className="flex flex-col gap-2">
+                        <p className="text-[10px] text-slate-500 uppercase tracking-wider">
+                          Demo / Secret Key Wallet
+                        </p>
+                        <div className="flex gap-2">
+                          {DEMO_WALLETS.map((w) => (
+                            <button
+                              key={w.name}
+                              onClick={() => {
+                                setDemoWallet(true);
+                                setSecretKey("");
+                                setAddressFromDemo(w.address);
+                              }}
+                              className="flex-1 py-2 rounded-lg border border-[#2A3338] bg-[#161E22] text-xs text-slate-300 hover:bg-[#1a2333] transition-colors"
+                            >
+                              {w.name}
+                            </button>
+                          ))}
+                          <button
+                            onClick={() => setDemoWallet(false)}
+                            className="flex-1 py-2 rounded-lg border border-[#2A3338] bg-[#161E22] text-xs text-slate-300 hover:bg-[#1a2333] transition-colors"
+                          >
+                            Secret Key
+                          </button>
+                        </div>
+                        {!demoWallet && (
+                          <input
+                            type="text"
+                            placeholder="Secret key (S...)"
+                            value={secretKey}
+                            onChange={(e) => setSecretKey(e.target.value)}
+                            className="w-full py-2 rounded-lg border border-[#2A3338] bg-[#161E22] text-xs text-slate-300 placeholder-slate-600 focus:outline-none focus:border-[#33C5E0]"
+                          />
+                        )}
+                        <button
+                          onClick={handleDevConnect}
+                          disabled={demoWallet ? false : secretKey.trim().length === 0}
+                          className="w-full py-2 rounded-lg bg-[#33C5E0] text-black text-xs font-medium hover:bg-[#33C5E0]/90 transition-colors"
+                        >
+                          Connect Dev Wallet
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <button
                   onClick={handleConnectClick}

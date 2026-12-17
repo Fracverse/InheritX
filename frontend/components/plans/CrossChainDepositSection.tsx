@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Loader2, Wallet } from "lucide-react";
+import { Loader2, Wallet, Copy } from "lucide-react";
 import {
   getOriginChain,
   getTokensForChain,
@@ -11,6 +11,7 @@ import type { OriginChainId, SourceToken } from "@/lib/bridge/types";
 import { useBridgeDeposit } from "@/hooks/useBridgeDeposit";
 import { useWallet } from "@/context/WalletContext";
 import { formatAddress } from "@/util/address";
+import { plansAPI } from "@/app/lib/api/plans";
 import { BridgeFeeBreakdown } from "./BridgeFeeBreakdown";
 import { BridgeProgressStepper } from "./BridgeProgressStepper";
 
@@ -18,6 +19,7 @@ interface CrossChainDepositSectionProps {
   amount: string;
   onAmountChange: (amount: string) => void;
   onBridgeComplete?: (transferId: string) => void;
+  planId?: string;
 }
 
 export function CrossChainDepositSection({
@@ -30,6 +32,32 @@ export function CrossChainDepositSection({
   const [sourceToken, setSourceToken] = useState<SourceToken>(
     getTokensForChain("ETH")[0]
   );
+  const [depositInfo, setDepositInfo] = useState<{
+    deposit_address: string;
+    memo: string;
+    memo_type: string;
+  } | null>(null);
+  const [depositLoading, setDepositLoading] = useState(false);
+
+  useEffect(() => {
+    if (transferId) {
+      onBridgeComplete?.(transferId);
+    }
+  }, [transferId, onBridgeComplete]);
+
+  useEffect(() => {
+    if (!planId) return;
+    setDepositLoading(true);
+    plansAPI
+      .getDepositAddress(planId)
+      .then(setDepositInfo)
+      .catch(() => setDepositInfo(null))
+      .finally(() => setDepositLoading(false));
+  }, [planId]);
+
+  const copyToClipboard = (text: string) => {
+    navigator.clipboard.writeText(text);
+  };
 
   const {
     quote,
@@ -76,6 +104,67 @@ export function CrossChainDepositSection({
           Allbridge.
         </p>
       </div>
+
+      {planId && (
+        <div className="rounded-xl border border-[#2A3338] bg-[#0A0F11] p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-[#33C5E0]">
+              Deposit Vault Address
+            </h4>
+            {depositLoading && <Loader2 size={13} className="animate-spin" />}
+          </div>
+          <p className="text-[10px] text-slate-500">
+            Funds sent to this address with the memo below are credited to plan{" "}
+            <span className="font-mono text-xs">{planId}</span>.
+          </p>
+          {depositInfo ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] text-[#92A5A8] uppercase tracking-wider">
+                  Deposit Address
+                </label>
+                <div className="flex gap-2">
+                  <p className="flex-1 text-sm font-mono text-[#33C5E0] break-all">
+                    {depositInfo.deposit_address}
+                  </p>
+                  <button
+                    onClick={() => copyToClipboard(depositInfo.deposit_address)}
+                    className="p-2 rounded-lg border border-[#2A3338] hover:bg-[#1a2333] text-[#92A5A8] transition-colors"
+                    title="Copy deposit address"
+                  >
+                    <Copy size={14} />
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] text-[#92A5A8] uppercase tracking-wider">
+                  Memo ({depositInfo.memo_type})
+                </label>
+                <div className="flex gap-2">
+                  <p className="flex-1 text-sm font-mono text-slate-200 break-all">
+                    {depositInfo.memo}
+                  </p>
+                  <button
+                    onClick={() => copyToClipboard(depositInfo.memo)}
+                    className="p-2 rounded-lg border border-[#2A3338] hover:bg-[#1a2333] text-[#92A5A8] transition-colors"
+                    title="Copy memo"
+                  >
+                    <Copy size={14} />
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p className="text-xs text-[#F56565] mt-2">
+              Always include the memo — deposits without it cannot be routed to
+              your plan.
+            </p>
+          ) : (
+            <p className="text-xs text-slate-500">
+              Unable to load deposit address. Please try again.
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="flex flex-col gap-1">
