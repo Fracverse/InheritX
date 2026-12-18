@@ -1,11 +1,14 @@
+pub mod admin_ops;
 pub mod api;
 pub mod auth;
 pub mod cache;
+pub mod compliance;
 pub mod config;
 pub mod db;
 pub mod email;
 pub mod inactivity_watchdog;
 
+pub mod kyc_documents;
 pub mod kyc_expiry;
 pub mod kyc_webhook;
 pub mod loan_lifecycle;
@@ -13,6 +16,7 @@ pub mod loan_lifecycle;
 pub mod metrics;
 pub mod middleware;
 pub mod password;
+pub mod plan_ops;
 
 #[cfg(feature = "pdf")]
 pub mod pdf;
@@ -21,6 +25,7 @@ pub mod stellar_anchor;
 pub mod stellar_submit;
 pub mod telemetry;
 pub mod webhooks;
+pub mod will_documents;
 pub mod ws;
 pub mod xdr;
 pub mod yield_calculator;
