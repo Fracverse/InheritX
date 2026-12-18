@@ -7,6 +7,8 @@ import { KYCProvider } from "@/context/KYCContext";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { WalletModal } from "@/components/WalletModal";
 import { LegalDisclaimerModal } from "@/components/LegalDisclaimerModal";
+import OfflineSyncHandler from "@/components/ui/OfflineSyncHandler";
+import NetworkBanner from "@/components/ui/NetworkBanner";
 
 import {
   OrganizationStructuredData,
@@ -116,9 +118,11 @@ export default function RootLayout({
           <AdminAuthProvider>
             <WalletProvider>
               <KYCProvider>
+                <NetworkBanner />
                 <main className="">{children}</main>
                 <WalletModal />
                 <LegalDisclaimerModal />
+                <OfflineSyncHandler />
               </KYCProvider>
             </WalletProvider>
           </AdminAuthProvider>

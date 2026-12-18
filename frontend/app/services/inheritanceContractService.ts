@@ -1,8 +1,12 @@
 import { apiClient, ApiError } from "@/app/lib/api/client";
 import {
+  buildContractPauseTransaction,
   buildCreateInheritancePlanTransaction,
+  buildUpdateInheritancePlanTransaction,
   describeContractError,
   ContractSimulationError,
+  readContractPaused,
+  type ContractPauseAction,
 } from "@/app/lib/stellar/sorobanClient";
 
 export { ContractSimulationError };
@@ -89,12 +93,25 @@ export async function submitSignedTransaction(
     );
 
     const hash = typeof response.hash === "string" ? response.hash : "";
-    const successful = response.successful !== false;
+    const successful = response.successful === true;
 
     if (!hash) {
       throw new TransactionSubmissionError(
         "The network accepted the request but returned no transaction hash.",
         response
+      );
+    }
+
+    if (!successful) {
+      throw new TransactionSubmissionError(
+        "The network rejected the transaction or has not confirmed it.",
+        response
+      );
+    }
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("stellar:transaction-confirmed", { detail: { hash } })
       );
     }
 
@@ -163,8 +180,136 @@ export async function invokeCreateInheritancePlan(options: {
   };
 }
 
+export interface UpdateInheritancePlanContractInput {
+  owner: string;
+  planId: string;
+  beneficiaries: ContractBeneficiaryInput[];
+  gracePeriodSeconds: number;
+  earnYield: boolean;
+}
+
+export interface InvokeUpdateInheritancePlanResult {
+  unsignedTransactionXdr: string;
+  signedTransactionXdr: string;
+  submission: SubmitTransactionResult;
+  explorerUrl: string;
+}
+
+/**
+ * Full on-chain plan update flow: build + simulate the update_plan transaction,
+ * ask the connected wallet to sign it, then relay the signed envelope through
+ * the backend's `/api/transactions/submit` endpoint. Reports progress via
+ * `onProgress` so the UI can show a step-by-step status.
+ */
+export async function invokeUpdateInheritancePlan(options: {
+  contractInput: UpdateInheritancePlanContractInput;
+  walletAddress: string;
+  signTransaction: TransactionSigner;
+  onProgress?: (progress: CreatePlanProgress) => void;
+}): Promise<InvokeUpdateInheritancePlanResult> {
+  const { contractInput, walletAddress, signTransaction, onProgress } = options;
+
+  onProgress?.({ stage: "building" });
+  const { unsignedTransactionXdr, networkPassphrase } =
+    await buildUpdateInheritancePlanTransaction(contractInput);
+
+  onProgress?.({ stage: "awaiting-signature" });
+  let signed;
+  try {
+    signed = await signTransaction(unsignedTransactionXdr, {
+      networkPassphrase,
+      address: walletAddress,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ContractSimulationError(
+      message.toLowerCase().includes("declin") || message.toLowerCase().includes("reject")
+        ? "Signature request was declined in the wallet."
+        : describeContractError(message),
+      error
+    );
+  }
+
+  onProgress?.({ stage: "submitting" });
+  const submission = await submitSignedTransaction(signed.signedTxXdr);
+
+  // Verify the transaction was successful before reporting confirmation
+  if (!submission.successful) {
+    throw new TransactionSubmissionError(
+      "The update transaction was submitted but did not succeed on the blockchain.",
+      submission.raw
+    );
+  }
+
+  onProgress?.({ stage: "confirmed" });
+  return {
+    unsignedTransactionXdr,
+    signedTransactionXdr: signed.signedTxXdr,
+    submission,
+    explorerUrl: stellarExpertTxUrl(submission.hash),
+  };
+}
+
+export type { ContractPauseAction };
+
+export interface InvokeContractPauseResult {
+  submission: SubmitTransactionResult;
+  explorerUrl: string;
+}
+
+/**
+ * Emergency pause / unpause of the inheritance contract by an admin: build +
+ * simulate `pause(admin)` / `unpause(admin)`, have the admin's wallet sign it,
+ * and relay it through `/api/transactions/submit`. Same stages as plan creation.
+ */
+export async function invokeContractPause(options: {
+  admin: string;
+  action: ContractPauseAction;
+  signTransaction: TransactionSigner;
+  onProgress?: (progress: CreatePlanProgress) => void;
+}): Promise<InvokeContractPauseResult> {
+  const { admin, action, signTransaction, onProgress } = options;
+
+  onProgress?.({ stage: "building" });
+  const { unsignedTransactionXdr, networkPassphrase } = await buildContractPauseTransaction(
+    admin,
+    action
+  );
+
+  onProgress?.({ stage: "awaiting-signature" });
+  let signed;
+  try {
+    signed = await signTransaction(unsignedTransactionXdr, { networkPassphrase, address: admin });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ContractSimulationError(
+      message.toLowerCase().includes("declin") || message.toLowerCase().includes("reject")
+        ? "Signature request was declined in the wallet."
+        : message,
+      error
+    );
+  }
+
+  onProgress?.({ stage: "submitting" });
+  const submission = await submitSignedTransaction(signed.signedTxXdr);
+  if (!submission.successful) {
+    throw new TransactionSubmissionError(
+      `The ${action} transaction was submitted but did not succeed.`,
+      submission.raw
+    );
+  }
+
+  onProgress?.({ stage: "confirmed" });
+  return { submission, explorerUrl: stellarExpertTxUrl(submission.hash) };
+}
+
+export { readContractPaused };
+
 export const inheritanceContractService = {
   buildCreateInheritancePlanXdr,
   submitSignedTransaction,
   invokeCreateInheritancePlan,
+  invokeUpdateInheritancePlan,
+  invokeContractPause,
+  readContractPaused,
 };

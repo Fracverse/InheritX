@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import inheritanceAPI from "@/app/lib/api/inheritance";
 import { useMockData } from "@/lib/api/dataSource";
+import { mockStore } from "@/lib/mockStore";
 import type { PlanBeneficiaryRequest } from "@/app/lib/api/inheritance";
 import {
   getSelectedTokenIdentifier,
@@ -28,6 +29,7 @@ import { CrossChainWalletProvider } from "@/context/CrossChainWalletContext";
 import { useWallet } from "@/context/WalletContext";
 import { formatAddress } from "@/util/address";
 import { YieldCalculatorWidget } from "@/components/dashboard/YieldCalculatorWidget";
+import { CreateInheritancePlanPanel } from "@/components/plans/CreateInheritancePlanPanel";
 
 const STEP_LABELS = ["Asset", "Amount", "Beneficiaries", "Confirm"];
 const DEFAULT_BENEFICIARY: DraftBeneficiary = {
@@ -49,7 +51,7 @@ function ErrorText({ message }: { message?: string }) {
   return <p className="mt-1 text-xs text-red-300">{message}</p>;
 }
 
-export default function CreateInheritancePlanPage() {
+function MockCreateInheritancePlanPage() {
   const { address, isConnected, openModal, kit, selectedWalletId } = useWallet();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<InheritancePlanDraft>({
@@ -176,7 +178,7 @@ export default function CreateInheritancePlanPage() {
 
     try {
       const newPlan = useMockData
-        ? require("@/lib/mockStore").mockStore.createPlan({
+        ? mockStore.createPlan({
             owner_address: hydratedDraft.owner,
             token_address: selectedToken,
             amount: Number(hydratedDraft.amount),
@@ -764,4 +766,15 @@ export default function CreateInheritancePlanPage() {
       </CrossChainWalletProvider>
     </KYCRequiredGuard>
   );
+}
+
+export default function CreateInheritancePlanPage() {
+  if (!useMockData) {
+    return (
+      <CrossChainWalletProvider>
+        <CreateInheritancePlanPanel />
+      </CrossChainWalletProvider>
+    );
+  }
+  return <MockCreateInheritancePlanPage />;
 }

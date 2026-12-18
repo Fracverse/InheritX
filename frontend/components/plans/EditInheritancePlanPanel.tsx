@@ -5,6 +5,12 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Plus, X, Save, AlertCircle, CheckCircle, Loader2 } from "lucide-react";
 import { plansAPI } from "@/app/lib/api/plans";
 import type { Plan, UpdatePlanRequest } from "@/app/lib/api/plans";
+import {
+  createGeneticVerificationAPI,
+  DEFAULT_PRIVACY_SETTINGS,
+  type PrivacySettings,
+} from "@/app/lib/api/geneticVerification";
+import { useAppStore } from "@/store";
 import { useWallet } from "@/context/WalletContext";
 import { AllocationFlowChart } from "@/components/plans/AllocationFlowChart";
 import type { BeneficiaryFlow } from "@/components/plans/AllocationFlowChart";
@@ -17,6 +23,12 @@ import {
   validateBeneficiaryDrafts,
   type BeneficiaryDraft,
 } from "@/components/plans/BeneficiaryAllocationRow";
+import {
+  invokeUpdateInheritancePlan,
+  ContractSimulationError,
+  type CreatePlanStage,
+  type ContractBeneficiaryInput,
+} from "@/app/services/inheritanceContractService";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -27,9 +39,19 @@ interface EditInheritancePlanPanelProps {
 }
 
 type TxStatus = "idle" | "signing" | "saving" | "success" | "error";
+type PrivacyStatus = "idle" | "saving" | "success" | "error";
+
+type PrivacyToggleKey = "allowFamilyMatching" | "zeroKnowledgeHashing";
 
 const SECONDS_PER_DAY = 86_400;
 const DEFAULT_YIELD_RATE_BPS = 500;
+
+const STAGE_LABELS: Record<CreatePlanStage, string> = {
+  building: "Building transaction…",
+  "awaiting-signature": "Awaiting wallet signature…",
+  submitting: "Submitting to the Stellar network…",
+  confirmed: "Confirmed on-chain.",
+};
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -38,7 +60,7 @@ function seedBeneficiaries(plan: Plan): BeneficiaryDraft[] {
     return plan.beneficiaries.map((b: any) => {
       const fiatAnchorInfo: string = b.fiat_anchor_info ?? "";
       const isFiat = fiatAnchorInfo.trim().length > 0;
-      let parsed: { name?: string; currency?: string; bank?: string; account?: string; daily_limit?: string } | null =
+      let parsed: { name?: string; currency?: string; anchor?: string; bank?: string; account?: string; daily_limit?: string } | null =
         null;
       if (isFiat) {
         try {
@@ -56,6 +78,7 @@ function seedBeneficiaries(plan: Plan): BeneficiaryDraft[] {
         fiatBank: parsed?.bank ?? "",
         fiatAccount: parsed?.account ?? "",
         fiatCurrency: parsed?.currency ?? "USD",
+        fiatAnchor: parsed?.anchor ?? "",
         fiatDailyLimit:
           parsed?.daily_limit ?? (b.fiat_daily_limit ? String(b.fiat_daily_limit) : ""),
         email: b.email ?? "",
@@ -71,6 +94,47 @@ function seedBeneficiaries(plan: Plan): BeneficiaryDraft[] {
   return [{ ...DEFAULT_BENEFICIARY_DRAFT }];
 }
 
+// ─── Privacy Toggle Row ───────────────────────────────────────────────────────
+
+interface PrivacyToggleRowProps {
+  label: string;
+  description: string;
+  checked: boolean;
+  onToggle: () => void;
+}
+
+function PrivacyToggleRow({
+  label,
+  description,
+  checked,
+  onToggle,
+}: PrivacyToggleRowProps) {
+  return (
+    <div className="flex items-start justify-between gap-4">
+      <div className="min-w-0">
+        <p className="text-sm text-slate-200">{label}</p>
+        <p className="text-xs text-[#92A5A8] mt-0.5">{description}</p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        onClick={onToggle}
+        className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#33C5E0] ${
+          checked ? "bg-[#33C5E0]" : "bg-[#2A3338]"
+        }`}
+      >
+        <span
+          className={`inline-block h-4 w-4 rounded-full bg-white shadow-md transform transition-transform ${
+            checked ? "translate-x-6" : "translate-x-1"
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
+
 // ─── Main Panel ───────────────────────────────────────────────────────────────
 
 export function EditInheritancePlanPanel({
@@ -78,7 +142,7 @@ export function EditInheritancePlanPanel({
   onClose,
   onSaved,
 }: EditInheritancePlanPanelProps) {
-  const { kit, selectedWalletId } = useWallet();
+  const { kit, selectedWalletId, address: walletAddress } = useWallet();
 
   const [title, setTitle] = useState(plan.title);
   const [description, setDescription] = useState(plan.description ?? "");
@@ -98,6 +162,20 @@ export function EditInheritancePlanPanel({
   const [txStatus, setTxStatus] = useState<TxStatus>("idle");
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [touched, setTouched] = useState(false);
+  const [stage, setStage] = useState<CreatePlanStage | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
+
+  // Genetic privacy preferences — seeded from the persisted store, falling back
+  // to the defaults, and written back on save.
+  const storedPrivacy = useAppStore((s) => s.geneticPrivacy[plan.id]);
+  const setGeneticPrivacySettings = useAppStore(
+    (s) => s.setGeneticPrivacySettings
+  );
+  const [privacy, setPrivacy] = useState<PrivacySettings>(
+    () => storedPrivacy ?? DEFAULT_PRIVACY_SETTINGS
+  );
+  const [privacyStatus, setPrivacyStatus] = useState<PrivacyStatus>("idle");
+  const [privacyError, setPrivacyError] = useState<string>("");
 
   const flowBeneficiaries: BeneficiaryFlow[] = beneficiaries.map((b) => ({
     name: b.name || "Unnamed",
@@ -137,26 +215,36 @@ export function EditInheritancePlanPanel({
     setBeneficiaries((prev) => prev.filter((_, i) => i !== index));
   }, []);
 
-  const buildXdr = (): string => {
-    // Constructs a placeholder unsigned XDR envelope representing the update call.
-    // In production this would call the Soroban contract SDK to build the real XDR.
-    return `unsigned-xdr::update_plan::${plan.id}::${Date.now()}`;
-  };
+  const togglePrivacy = useCallback((key: PrivacyToggleKey) => {
+    setPrivacy((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
 
-  const signWithWallet = async (xdr: string): Promise<string> => {
-    if (!kit || !selectedWalletId) {
-      throw new Error("No wallet connected");
+  const handleSavePrivacy = useCallback(async () => {
+    setPrivacyStatus("saving");
+    setPrivacyError("");
+    try {
+      const saved = await createGeneticVerificationAPI().updateGeneticPrivacySettings(
+        plan.id,
+        privacy
+      );
+      setPrivacy(saved);
+      setGeneticPrivacySettings(plan.id, saved);
+      setPrivacyStatus("success");
+      setTimeout(() => setPrivacyStatus("idle"), 3000);
+    } catch (err) {
+      setPrivacyStatus("error");
+      setPrivacyError(
+        err instanceof Error ? err.message : "Failed to save privacy settings."
+      );
     }
-    // signTransaction returns the signed XDR that can be submitted to the network.
-    const result = await kit.signTransaction(xdr);
-    return result.signedTxXdr;
-  };
+  }, [plan.id, privacy, setGeneticPrivacySettings]);
 
   const handleSave = async () => {
     setTouched(true);
 
     if (!title.trim()) {
       setErrorMessage("Title is required.");
+      setTxStatus("error");
       return;
     }
 
@@ -167,54 +255,116 @@ export function EditInheritancePlanPanel({
           totalError ||
           "All beneficiaries must have a name and a valid Stellar wallet address."
       );
+      setTxStatus("error");
+      return;
+    }
+
+    if (!kit || !selectedWalletId) {
+      setErrorMessage("Please connect your wallet first.");
+      setTxStatus("error");
+      return;
+    }
+
+    if (!walletAddress) {
+      setErrorMessage("Wallet address not available.");
+      setTxStatus("error");
+      return;
+    }
+
+    // Reject mock/test addresses in production update flows
+    const mockAddresses = [
+      "MOCK_ADDRESS",
+      "GDE2KZQ4QGJZ5Z5QW2Y4B7Y6Q5D3P9V8N7M6L5K4J3H2G1FTEST", // E2E mock
+    ];
+    if (mockAddresses.includes(walletAddress) || walletAddress.startsWith("GTEST")) {
+      setErrorMessage("Cannot update plan with a test wallet. Please connect a real wallet.");
+      setTxStatus("error");
       return;
     }
 
     setErrorMessage("");
     setTxStatus("signing");
+    setStage(null);
+    setTxHash(null);
 
     try {
-      const xdr = buildXdr();
-      await signWithWallet(xdr);
-    } catch {
-      // Wallet signing rejected or unavailable — proceed without signed XDR in dev.
-    }
+      // Convert beneficiaries to contract format
+      const contractBeneficiaries: ContractBeneficiaryInput[] = beneficiaries.map((b, idx) => ({
+        fullName: b.name || "Unnamed",
+        email: b.email || "",
+        claimCode: parseInt(b.claimCode || "0", 10),
+        bankAccount: b.isFiat ? `${b.fiatBank}:${b.fiatAccount}` : b.address,
+        allocationBp: b.allocationBps || 0,
+        priority: idx + 1,
+        walletAddress: b.isFiat ? undefined : (b.address || undefined),
+      }));
 
-    setTxStatus("saving");
+      // Invoke update_plan on-chain
+      const result = await invokeUpdateInheritancePlan({
+        contractInput: {
+          owner: walletAddress,
+          planId: plan.id,
+          beneficiaries: contractBeneficiaries,
+          gracePeriodSeconds: inactivityDays * SECONDS_PER_DAY,
+          earnYield: yieldEnabled,
+        },
+        walletAddress,
+        signTransaction: kit.signTransaction,
+        onProgress: (progress) => setStage(progress.stage),
+      });
 
-    const updateRequest: UpdatePlanRequest = {
-      beneficiaries: beneficiaries.map(beneficiaryDraftToRequest),
-      grace_period: inactivityDays * SECONDS_PER_DAY,
-      earn_yield: yieldEnabled,
-      yield_rate_bps: yieldEnabled ? yieldRateBps : 0,
-    };
+      setTxHash(result.submission.hash);
+      setStage(null);
+      setTxStatus("saving");
 
-    try {
-      const updated = await plansAPI.updatePlan(plan.id, updateRequest);
-      const merged: Plan = {
-        ...plan,
-        title,
-        description: description || undefined,
-        status: updated.status,
-        is_active: updated.is_active,
-        amount: Number(updated.amount),
-        owner_address: updated.owner_address,
-        token_address: updated.token_address,
-        grace_period_seconds: updated.grace_period_seconds,
-        yield_rate_bps: updated.yield_rate_bps,
-        earn_yield: updated.earn_yield,
-        accrued_yield: updated.accrued_yield,
-        last_ping: updated.last_ping,
-        beneficiaries: updated.beneficiaries,
-        updated_at: new Date().toISOString(),
+      // Synchronize backend after successful blockchain confirmation
+      const updateRequest: UpdatePlanRequest = {
+        beneficiaries: beneficiaries.map(beneficiaryDraftToRequest),
+        grace_period: inactivityDays * SECONDS_PER_DAY,
+        earn_yield: yieldEnabled,
+        yield_rate_bps: yieldEnabled ? yieldRateBps : 0,
       };
-      setTxStatus("success");
-      setTimeout(() => onSaved(merged), 1200);
+
+      try {
+        const updated = await plansAPI.updatePlan(plan.id, updateRequest);
+        const merged: Plan = {
+          ...plan,
+          title,
+          description: description || undefined,
+          status: updated.status,
+          is_active: updated.is_active,
+          amount: Number(updated.amount),
+          owner_address: updated.owner_address,
+          token_address: updated.token_address,
+          grace_period_seconds: updated.grace_period_seconds,
+          yield_rate_bps: updated.yield_rate_bps,
+          earn_yield: updated.earn_yield,
+          accrued_yield: updated.accrued_yield,
+          last_ping: updated.last_ping,
+          beneficiaries: updated.beneficiaries,
+          updated_at: new Date().toISOString(),
+        };
+        setTxStatus("success");
+        setTimeout(() => onSaved(merged), 1200);
+      } catch (err) {
+        // Backend sync failed but blockchain succeeded
+        setTxStatus("error");
+        setErrorMessage(
+          `Plan updated on-chain (tx: ${result.submission.hash.slice(0, 8)}…) but backend sync failed: ${
+            err instanceof Error ? err.message : "Unknown error"
+          }`
+        );
+      }
     } catch (err) {
       setTxStatus("error");
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to save changes."
-      );
+      setStage(null);
+      if (err instanceof ContractSimulationError) {
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage(
+          err instanceof Error ? err.message : "Failed to update plan."
+        );
+      }
     }
   };
 
@@ -436,6 +586,110 @@ export function EditInheritancePlanPanel({
                 : "Yield harvesting is disabled — assets are held without earning interest."}
             </p>
           </section>
+
+          {/* Genetic Privacy */}
+          <section>
+            <h3 className="text-xs font-semibold text-[#33C5E0] uppercase tracking-wider mb-3">
+              Genetic Privacy
+            </h3>
+
+            <div className="space-y-4">
+              <PrivacyToggleRow
+                label="Allow Family Matching"
+                description="Match this plan's DNA hash against relatives who have opted in."
+                checked={privacy.allowFamilyMatching}
+                onToggle={() => togglePrivacy("allowFamilyMatching")}
+              />
+
+              <PrivacyToggleRow
+                label="Zero-Knowledge Hashing"
+                description="Compare genetic data using zero-knowledge hashes instead of raw data."
+                checked={privacy.zeroKnowledgeHashing}
+                onToggle={() => togglePrivacy("zeroKnowledgeHashing")}
+              />
+
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="edit-data-expiry"
+                  className="text-xs text-[#92A5A8]"
+                >
+                  Data Expiry Duration (days)
+                </label>
+                <input
+                  id="edit-data-expiry"
+                  type="number"
+                  min={-1}
+                  value={privacy.dataExpiryDays}
+                  onChange={(e) =>
+                    setPrivacy((p) => ({
+                      ...p,
+                      dataExpiryDays: Number(e.target.value),
+                    }))
+                  }
+                  className="w-40 bg-[#0A0F11] border border-[#2A3338] rounded-lg px-4 py-2.5 text-sm text-slate-200 focus:outline-none focus:border-[#33C5E0] transition-colors"
+                />
+                <p className="text-[11px] text-[#92A5A8]">
+                  Stored genetic data is deleted after this many days. Use -1 for
+                  indefinite retention.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSavePrivacy}
+              disabled={privacyStatus === "saving"}
+              className="mt-4 flex items-center gap-2 px-4 py-2 text-sm font-medium text-black bg-[#33C5E0] hover:bg-cyan-300 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {privacyStatus === "saving" && (
+                <Loader2 size={15} className="animate-spin" />
+              )}
+              {privacyStatus === "saving" ? "Saving…" : "Save Privacy Settings"}
+            </button>
+
+            <AnimatePresence>
+              {privacyStatus === "success" && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="mt-3 flex items-center gap-3 p-3 rounded-lg bg-[#48BB7814] border border-[#48BB7840] text-[#48BB78] text-sm"
+                >
+                  <CheckCircle size={16} className="flex-shrink-0" />
+                  <span>Privacy settings saved.</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {privacyStatus === "error" && privacyError && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="mt-3 flex items-start gap-3 p-3 rounded-lg bg-[#F5656514] border border-[#F5656540] text-[#F56565] text-sm"
+                >
+                  <AlertCircle size={16} className="mt-0.5 flex-shrink-0" />
+                  <span>{privacyError}</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </section>
+
+          {/* Transaction progress */}
+          <AnimatePresence>
+            {stage && txStatus === "signing" && (
+              <motion.div
+                initial={{opacity: 0, y: -6}}
+                animate={{opacity: 1, y: 0}}
+                exit={{opacity: 0}}
+                className="flex items-center gap-3 p-3 rounded-lg bg-[#33C5E014] border border-[#33C5E040] text-[#33C5E0] text-sm"
+              >
+                <Loader2 size={16} className="animate-spin flex-shrink-0" />
+                <span>{STAGE_LABELS[stage]}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {/* Error message */}
           <AnimatePresence>
