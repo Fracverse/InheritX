@@ -153,11 +153,11 @@ export function CrossChainDepositSection({
                   </button>
                 </div>
               </div>
+              <p className="text-xs text-[#F56565] mt-2">
+                Always include the memo — deposits without it cannot be routed to
+                your plan.
+              </p>
             </div>
-            <p className="text-xs text-[#F56565] mt-2">
-              Always include the memo — deposits without it cannot be routed to
-              your plan.
-            </p>
           ) : (
             <p className="text-xs text-slate-500">
               Unable to load deposit address. Please try again.
