@@ -141,13 +141,16 @@ impl DbManager {
         }
 
         Err(last_error.unwrap_or_else(|| {
-            sqlx::Error::Configuration("failed to connect to PostgreSQL".into()))
+            sqlx::Error::Configuration("failed to connect to PostgreSQL".into())
         }))
     }
 
     /// Creates a read-replica connection pool for read-only queries (Issue #1124).
     /// Falls back to the primary database URL when no replica is configured.
-    pub async fn create_read_pool(database_url: &str, read_database_url: Option<&str>) -> Result<PgPool, sqlx::Error> {
+    pub async fn create_read_pool(
+        database_url: &str,
+        read_database_url: Option<&str>,
+    ) -> Result<PgPool, sqlx::Error> {
         let url = read_database_url.unwrap_or(database_url);
         Self::create_pool(url).await
     }

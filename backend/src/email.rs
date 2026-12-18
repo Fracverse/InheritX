@@ -1,5 +1,5 @@
-use log::{error, info};
 use rand::RngCore;
+use tracing::{error, info};
 
 /// Generates a secure 64-character hex verification token (Issue #1129).
 pub fn generate_verification_token() -> String {
@@ -18,7 +18,9 @@ pub async fn send_verification_email(email: &str, token: &str) -> Result<(), Str
         token
     );
 
-    let sendgrid_key = std::env::var("SENDGRID_API_KEY").ok().filter(|k| !k.is_empty());
+    let sendgrid_key = std::env::var("SENDGRID_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty());
 
     if let Some(api_key) = sendgrid_key {
         let client = reqwest::Client::new();
