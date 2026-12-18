@@ -3193,7 +3193,11 @@ impl InheritanceContract {
     /// Check if a beneficiary has an active vesting schedule
     fn has_active_vesting_schedule(env: &Env, plan_id: u64, beneficiary_index: u32) -> bool {
         let key = DataKey::Vs(plan_id, beneficiary_index);
-        match env.storage().persistent().get::<DataKey, VestingSchedule>(&key) {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, VestingSchedule>(&key)
+        {
             Some(sched) => {
                 let now = env.ledger().timestamp();
                 let elapsed = now.saturating_sub(sched.start_time);
@@ -3207,7 +3211,11 @@ impl InheritanceContract {
     /// Get vested (claimable) amount for a beneficiary from its vesting schedule.
     fn get_vesting_exit_settlement(env: &Env, plan_id: u64, beneficiary_index: u32) -> u64 {
         let key = DataKey::Vs(plan_id, beneficiary_index);
-        let Some(sched) = env.storage().persistent().get::<DataKey, VestingSchedule>(&key) else {
+        let Some(sched) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, VestingSchedule>(&key)
+        else {
             return 0;
         };
         let now = env.ledger().timestamp();
@@ -4308,7 +4316,12 @@ impl InheritanceContract {
             .persistent()
             .set(&DataKey::Vs(plan_id, beneficiary_index), &sched);
 
-        log!(&env, "Configured vesting for plan {} beneficiary {}", plan_id, beneficiary_index);
+        log!(
+            &env,
+            "Configured vesting for plan {} beneficiary {}",
+            plan_id,
+            beneficiary_index
+        );
         Ok(())
     }
 

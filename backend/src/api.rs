@@ -3067,7 +3067,6 @@ fn db_error_response(action: &str, error: sqlx::Error) -> Response {
         .into_response()
 }
 
-
 // Handler: Ping Plan
 // Binds the proof-of-life ping to the authenticated signer: the requested
 // owner must match the public key established by signature_auth_middleware.
