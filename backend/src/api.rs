@@ -3205,13 +3205,11 @@ async fn upload_genetic_data(
     Path(plan_id): Path<Uuid>,
     Json(payload): Json<UploadGeneticRequest>,
 ) -> impl IntoResponse {
-    let _ = sqlx::query(
-        "UPDATE plans SET genetic_data_hash = $1 WHERE id = $2",
-    )
-    .bind(payload.genetic_data_hash)
-    .bind(plan_id)
-    .execute(&state.db_pool)
-    .await;
+    let _ = sqlx::query("UPDATE plans SET genetic_data_hash = $1 WHERE id = $2")
+        .bind(payload.genetic_data_hash)
+        .bind(plan_id)
+        .execute(&state.db_pool)
+        .await;
 
     (
         StatusCode::OK,
@@ -3253,9 +3251,7 @@ async fn get_genetic_data(
 }
 
 /// GET /api/genetic/{plan_id}/privacy
-async fn get_genetic_privacy(
-    Path(_plan_id): Path<Uuid>,
-) -> impl IntoResponse {
+async fn get_genetic_privacy(Path(_plan_id): Path<Uuid>) -> impl IntoResponse {
     (
         StatusCode::OK,
         Json(serde_json::json!({
