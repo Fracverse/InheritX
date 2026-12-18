@@ -38,7 +38,7 @@ pub async fn send_verification_email(email: &str, token: &str) -> Result<(), Str
 
         let res = client
             .post("https://api.sendgrid.com/v3/mail/send")
-            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Authorization", format!("Bearer {api_key}"))
             .header("Content-Type", "application/json")
             .json(&payload)
             .send()
@@ -53,7 +53,7 @@ pub async fn send_verification_email(email: &str, token: &str) -> Result<(), Str
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
                 error!(status = %status, body = %text, "SendGrid API failed to send verification email");
-                Err(format!("SendGrid error: {}", status))
+                Err(format!("SendGrid error: {status}"))
             }
             Err(e) => {
                 error!(error = %e, "HTTP request to SendGrid failed");
