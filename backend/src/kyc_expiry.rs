@@ -47,11 +47,14 @@ impl KycExpiryPollerService {
             return Ok(());
         }
 
-        info!(count = expired_rows.len(), "Found expired KYC records requiring annual re-verification");
+        info!(
+            count = expired_rows.len(),
+            "Found expired KYC records requiring annual re-verification"
+        );
 
         for (wallet_address,) in expired_rows {
             let _ = sqlx::query(
-                "UPDATE kyc_records SET status = 'needs_review' WHERE wallet_address = $1"
+                "UPDATE kyc_records SET status = 'needs_review' WHERE wallet_address = $1",
             )
             .bind(&wallet_address)
             .execute(pool)

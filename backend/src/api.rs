@@ -5399,7 +5399,6 @@ async fn verify_beneficiary(
     }
 }
 
-
 #[cfg(test)]
 mod guardian_tests {
     use super::*;
