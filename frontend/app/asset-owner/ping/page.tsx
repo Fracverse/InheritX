@@ -5,6 +5,7 @@ import { useWallet } from "@/context/WalletContext";
 import { plansAPI, type Plan } from "@/app/lib/api/plans";
 import inheritanceAPI from "@/app/lib/api/inheritance";
 import { formatAddress } from "@/util/address";
+import { useInactivityTimer } from "@/app/hooks/useInactivityTimer";
 import { getPlans, useMockData } from "@/lib/api/dataSource";
 import { mockStore } from "@/lib/mockStore";
 import {
@@ -47,7 +48,7 @@ function PingHistoryRow({ ping }: { ping: { pinged_at: string | number; accrued_
 }
 
 export default function PingPage() {
-  const { isConnected, address, kit, openModal } = useWallet();
+  const { address: stellarAddress, isConnected, kit, openModal } = useWallet();
   const [plans, setPlans] = useState<Plan[]>([]);
   const [selectedPlan, setSelectedPlan] = useState<Plan | null>(null);
   const [loading, setLoading] = useState(true);
@@ -64,7 +65,7 @@ export default function PingPage() {
       try {
         source = useMockData
           ? mockStore.getPlans()
-          : await getPlans(address ?? undefined);
+          : await getPlans(stellarAddress ?? undefined);
       } catch (err) {
         if (!cancelled) {
           setPingError(err instanceof Error ? err.message : "Failed to load plans.");
@@ -72,7 +73,7 @@ export default function PingPage() {
       }
       if (cancelled) return;
 
-      const activePlans = source.filter((p) => p.status?.toUpperCase() === "ACTIVE");
+      const activePlans = source.filter((p: any) => p.status?.toUpperCase() === "ACTIVE");
       setPlans(activePlans);
       if (activePlans.length > 0) setSelectedPlan(activePlans[0]);
       setLoading(false);
@@ -80,7 +81,12 @@ export default function PingPage() {
 
     loadPlans();
     return () => { cancelled = true; };
-  }, [isConnected, address]);
+  }, [isConnected, stellarAddress]);
+
+  const timer = selectedPlan ? useInactivityTimer({
+    planId: selectedPlan.id,
+    enabled: isConnected,
+  }) : null;
 
   const handlePing = async () => {
     if (!selectedPlan) return;
@@ -193,6 +199,18 @@ export default function PingPage() {
                   <p className="text-[10px] text-slate-500">Last ping</p>
                 </div>
               </div>
+
+              {timer && !timer.loading && (
+                <div className={`mb-4 p-3 rounded-xl border text-xs font-medium ${
+                  timer.timerState.isSoonWarning
+                    ? "bg-orange-500/10 border-orange-500/20 text-orange-400"
+                    : "bg-slate-500/10 border-slate-500/20 text-slate-400"
+                }`}>
+                {timer.timerState.isSoonWarning
+                  ? `⚠ Warning: claimable in ${timer.timerState.days}d ${timer.timerState.hours}h — send a ping to reset the timer.`
+                  : `Ping timer: ${timer.timerState.days}d ${timer.timerState.hours}h ${timer.timerState.minutes}m remaining`}
+                </div>
+              )}
 
               {/* Ping Button */}
               <button

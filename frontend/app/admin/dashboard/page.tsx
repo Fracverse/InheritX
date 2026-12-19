@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { MetricsCards } from "@/components/admin/metrics/MetricsCards";
 import { TVLChart } from "@/components/admin/metrics/TVLChart";
 import { AssetDistributionChart } from "@/components/admin/metrics/AssetDistributionChart";
+import { APYConfigForm } from "@/components/admin/APYConfigForm";
 import { EmergencyPausePanel } from "@/components/admin/EmergencyPausePanel";
 import { adminAPI, AdminMetrics } from "@/app/lib/api/admin";
 import { mockAdminMetrics } from "@/lib/mockAdminUsers";
@@ -44,6 +45,8 @@ export default function AdminDashboardPage() {
       <EmergencyPausePanel />
 
       <MetricsCards metrics={metrics} loading={loading} />
+
+      <APYConfigForm />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2">

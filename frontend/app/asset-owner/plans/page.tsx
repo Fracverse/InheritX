@@ -141,7 +141,7 @@ function PlanCard({ plan, onClaim, onUpload }: PlanCardProps) {
       {/* Footer */}
       <div className="px-5 py-3 bg-[#0A0F11] border-t border-[#2A3338] flex items-center justify-between gap-3">
         <Link
-          href={`/asset-owner/plans/${plan.id}/edit`}
+          href={`/asset-owner/plans/${encodeURIComponent(plan.id)}/edit`}
           className="text-xs text-[#92A5A8] hover:text-white transition-colors flex items-center gap-1"
         >
           <Edit3 size={11} /> Edit

@@ -298,6 +298,14 @@ export class AdminAPI {
   }
 
   /**
+   * Update yield calculator base APY basis points for supported assets
+   * (Issue #1092).
+   */
+  async updateYieldRates(payload: { rates: { asset: string; yieldRateBps: number }[] }): Promise<any> {
+    return apiClient.post("/api/admin/yield/rates", payload);
+  }
+
+  /**
    * Fetch every page of an admin list endpoint and map each record.
    */
   private async fetchAllPages<T>(

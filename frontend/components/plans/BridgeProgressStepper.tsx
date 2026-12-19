@@ -1,7 +1,8 @@
 "use client";
 
-import { Check, Circle, Loader2, X } from "lucide-react";
+import { Check, Circle, ExternalLink, Loader2, X } from "lucide-react";
 import type { BridgeStep, BridgeStepStatus } from "@/lib/bridge/types";
+import { buildExplorerUrl } from "@/lib/bridge/network";
 
 interface BridgeProgressStepperProps {
   steps: BridgeStep[];
@@ -69,7 +70,19 @@ export function BridgeProgressStepper({ steps }: BridgeProgressStepperProps) {
 
           <div className="min-w-0 flex-1 pt-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm font-medium text-slate-100">{step.label}</p>
+              {step.explorerUrl && step.txHash ? (
+                <a
+                  href={step.explorerUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="flex items-center gap-1 text-sm font-medium text-[#33C5E0] hover:text-cyan-300 transition-colors"
+                >
+                  {step.label}
+                  <ExternalLink size={12} />
+                </a>
+              ) : (
+                <p className="text-sm font-medium text-slate-100">{step.label}</p>
+              )}
               <span
                 className={`text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full ${
                   step.status === "completed"
