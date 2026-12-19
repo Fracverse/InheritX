@@ -145,6 +145,16 @@ impl DbManager {
         }))
     }
 
+    /// Creates a read-replica connection pool for read-only queries (Issue #1124).
+    /// Falls back to the primary database URL when no replica is configured.
+    pub async fn create_read_pool(
+        database_url: &str,
+        read_database_url: Option<&str>,
+    ) -> Result<PgPool, sqlx::Error> {
+        let url = read_database_url.unwrap_or(database_url);
+        Self::create_pool(url).await
+    }
+
     /// Runs database migrations
     pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
         let _ = sqlx::query(

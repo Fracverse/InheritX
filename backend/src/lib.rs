@@ -5,9 +5,11 @@ pub mod cache;
 pub mod compliance;
 pub mod config;
 pub mod db;
+pub mod email;
 pub mod inactivity_watchdog;
 
 pub mod kyc_documents;
+pub mod kyc_expiry;
 pub mod kyc_webhook;
 pub mod loan_lifecycle;
 #[cfg(feature = "metrics")]
