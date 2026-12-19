@@ -97,6 +97,16 @@ pub struct BeneficiaryInput {
     pub contingency_address: Option<Address>,
 }
 
+/// Vesting schedule for a beneficiary. Vested amount = total_allocatable *
+/// min(elapsed_since_start, duration) / duration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VestingSchedule {
+    pub start_time: u64,
+    pub duration: u64,
+    pub total_allocatable: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InheritancePlan {
@@ -242,6 +252,8 @@ pub enum AuxKey {
     Bbl(u64, Address),      // (plan_id, token) -> u64 balance held for this plan
     Btk(u64),               // plan_id -> Vec<Address> of basket tokens
     Bcl(u64, u32, Address), // (plan_id, beneficiary_index, token) -> bool claimed
+    // Vesting schedule (Issue #1278) — moved from DataKey to stay within 50-variant limit
+    Vs(u64, u32), // (plan_id, beneficiary_index) -> VestingSchedule
 }
 
 #[contracttype]
@@ -3180,10 +3192,21 @@ impl InheritanceContract {
     }
 
     /// Check if a beneficiary has an active vesting schedule
-    fn has_active_vesting_schedule(_env: &Env, _plan_id: u64, _beneficiary_index: u32) -> bool {
-        // For MVP, we don't implement vesting schedules yet
-        // This is a placeholder that always returns false
-        false
+    fn has_active_vesting_schedule(env: &Env, plan_id: u64, beneficiary_index: u32) -> bool {
+        let key = AuxKey::Vs(plan_id, beneficiary_index);
+        match env
+            .storage()
+            .persistent()
+            .get::<AuxKey, VestingSchedule>(&key)
+        {
+            Some(sched) => {
+                let now = env.ledger().timestamp();
+                let elapsed = now.saturating_sub(sched.start_time);
+                // Active while vesting window is still open and not fully vested.
+                elapsed < sched.duration && sched.total_allocatable > 0
+            }
+            None => false,
+        }
     }
 
     /// Get vesting exit settlement amount for a beneficiary
@@ -4234,6 +4257,69 @@ impl InheritanceContract {
         }
 
         Ok(())
+    }
+
+    /// Configure a vesting schedule for a beneficiary of a plan.
+    /// Only the plan owner can configure vesting.
+    ///
+    /// # Arguments
+    /// * `owner` - The plan owner (must authorize this call)
+    /// * `plan_id` - The ID of the plan
+    /// * `beneficiary_index` - Index of the beneficiary
+    /// * `start_time` - Ledger timestamp when vesting begins
+    /// * `duration` - Total vesting duration in seconds
+    /// * `total_allocatable` - Total amount that vests over the duration
+    ///
+    /// # Errors
+    /// - Unauthorized: If caller is not the plan owner
+    /// - PlanNotFound: If plan_id doesn't exist
+    /// - InvalidBeneficiaryIndex: If beneficiary_index is out of range
+    pub fn configure_vesting(
+        env: Env,
+        owner: Address,
+        plan_id: u64,
+        beneficiary_index: u32,
+        start_time: u64,
+        duration: u64,
+        total_allocatable: u64,
+    ) -> Result<(), InheritanceError> {
+        owner.require_auth();
+
+        let plan = Self::get_plan(&env, plan_id).ok_or(InheritanceError::PlanNotFound)?;
+        if plan.owner != owner {
+            return Err(InheritanceError::Unauthorized);
+        }
+        if beneficiary_index >= plan.beneficiaries.len() {
+            return Err(InheritanceError::InvalidBeneficiaryIndex);
+        }
+
+        let sched = VestingSchedule {
+            start_time,
+            duration,
+            total_allocatable,
+        };
+        env.storage()
+            .persistent()
+            .set(&AuxKey::Vs(plan_id, beneficiary_index), &sched);
+
+        log!(
+            &env,
+            "Configured vesting for plan {} beneficiary {}",
+            plan_id,
+            beneficiary_index
+        );
+        Ok(())
+    }
+
+    /// Read the vesting schedule for a beneficiary of a plan.
+    pub fn get_vesting_schedule(
+        env: Env,
+        plan_id: u64,
+        beneficiary_index: u32,
+    ) -> Option<VestingSchedule> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::Vs(plan_id, beneficiary_index))
     }
 
     /// Retrieve a specific deactivated plan (User)
