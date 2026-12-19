@@ -65,7 +65,7 @@ export default function PingPage() {
       try {
         source = useMockData
           ? mockStore.getPlans()
-          : await getPlans(address ?? undefined);
+          : await getPlans(stellarAddress ?? undefined);
       } catch (err) {
         if (!cancelled) {
           setPingError(err instanceof Error ? err.message : "Failed to load plans.");
@@ -81,7 +81,7 @@ export default function PingPage() {
 
     loadPlans();
     return () => { cancelled = true; };
-  }, [isConnected, address]);
+  }, [isConnected, stellarAddress]);
 
   const timer = selectedPlan ? useInactivityTimer({
     planId: selectedPlan.id,

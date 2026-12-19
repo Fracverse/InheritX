@@ -130,7 +130,11 @@ export function WalletModal({
     if (demoWallet) {
       setAddressFromDemo(DEMO_WALLETS[0].address);
     } else if (secretKey.trim()) {
-      setAddressFromDemo("GDEV" + secretKey.trim().slice(-6));
+      // Derive a testnet address prefix from the key suffix for local dev only.
+      // The secret key itself is never persisted — only the derived address is stored.
+      const devAddress = "GDEV" + secretKey.trim().slice(-6);
+      setSecretKey(""); // clear key from state before persisting the address
+      setAddressFromDemo(devAddress);
     }
     setDevMode(false);
   };

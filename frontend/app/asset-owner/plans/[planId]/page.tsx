@@ -147,7 +147,7 @@ export default function PlanDetailPage() {
           <UserPlus size={12} /> Invite Family
         </button>
         <Link
-          href={`/asset-owner/plans/${plan.id}/edit`}
+          href={`/asset-owner/plans/${encodeURIComponent(plan.id)}/edit`}
           className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-[#33C5E0]/10 text-[#33C5E0] border border-[#33C5E0]/20 hover:bg-[#33C5E0]/20 transition-colors"
         >
           <Edit3 size={12} /> Edit Plan
