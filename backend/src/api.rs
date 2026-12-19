@@ -865,7 +865,8 @@ pub(crate) async fn load_beneficiaries(
 ) -> Result<Vec<BeneficiaryResponse>, sqlx::Error> {
     let rows = sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
@@ -1369,7 +1370,7 @@ async fn update_plan(
     };
 
     let previous_beneficiaries = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit FROM beneficiaries WHERE plan_id = $1 ORDER BY id"
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, email, verification_status, verification_token FROM beneficiaries WHERE plan_id = $1 ORDER BY id"
     )
     .bind(plan_id)
     .fetch_all(&mut *tx)
@@ -1553,7 +1554,7 @@ async fn update_plan(
     };
 
     let beneficiaries = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit FROM beneficiaries WHERE plan_id = $1"
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, email, verification_status, verification_token FROM beneficiaries WHERE plan_id = $1"
     )
     .bind(plan_id)
     .fetch_all(&state.db_pool)
@@ -3268,7 +3269,8 @@ async fn trigger_payout(
     // 5. Load beneficiaries for the plan
     let beneficiaries_rows = match sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
@@ -4161,7 +4163,8 @@ pub async fn get_plan_report(
 
     // 2. Fetch beneficiaries
     let beneficiary_rows = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit \
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, \
+          email, verification_status, verification_token \
           FROM beneficiaries WHERE plan_id = $1 ORDER BY allocation_bps DESC",
     )
     .bind(plan_id)
@@ -4983,7 +4986,8 @@ async fn claim_plan(
     // 4. Load beneficiaries and check KYC approval status
     let beneficiaries_rows = match sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
