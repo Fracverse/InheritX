@@ -49,6 +49,7 @@ pub struct PlanBeneficiary {
     pub name: String,
     pub allocation_bps: u32,
     pub fiat_anchor_info: String,
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +74,9 @@ pub struct Plan {
 pub struct AppState {
     pub anchor: Arc<AnchorRegistry>,
     pub db_pool: sqlx::PgPool,
+    /// Optional read-replica pool. Read-only queries (e.g. analytics) are
+    /// routed here when configured (Issue #1124).
+    pub read_pool: Option<sqlx::PgPool>,
     pub kyc_webhook_secret: Option<String>,
     pub kyc_max_resubmit_attempts: u32,
     pub apy_config: yield_calculator::ApyConfig,
@@ -730,6 +734,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/kyc/submit", post(submit_kyc))
         .route("/api/kyc/required", get(is_kyc_required))
         .route("/api/kyc/requirements", get(get_kyc_requirements))
+        .route("/api/beneficiary/verify", get(verify_beneficiary))
         .route("/api/health", get(health_check))
         .route("/api/announcements", get(list_active_announcements))
         .route("/api/transactions/submit", post(submit_transaction))
@@ -825,6 +830,9 @@ pub struct BeneficiaryRow {
     pub allocation_bps: i32,
     pub fiat_anchor_info: String,
     pub fiat_daily_limit: rust_decimal::Decimal,
+    pub email: String,
+    pub verification_status: String,
+    pub verification_token: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -896,7 +904,8 @@ pub(crate) async fn load_beneficiaries(
 ) -> Result<Vec<BeneficiaryResponse>, sqlx::Error> {
     let rows = sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
@@ -1160,25 +1169,41 @@ async fn create_plan(
 
     let mut inserted_beneficiaries = Vec::new();
     for b in &payload.beneficiaries {
+        let verification_token = crate::email::generate_verification_token();
+        let email = b.email.as_deref().unwrap_or("");
         let beneficiary_row = match sqlx::query_as::<_, BeneficiaryRow>(
             r#"
             INSERT INTO beneficiaries (
                 plan_id,
                 wallet_address,
                 allocation_bps,
-                fiat_anchor_info
-            ) VALUES ($1, $2, $3, $4)
-            RETURNING id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+                fiat_anchor_info,
+                email,
+                verification_status,
+                verification_token
+            ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6)
+            RETURNING id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, email, verification_status, verification_token
             "#,
         )
         .bind(plan_row.id)
         .bind(&b.address)
         .bind(b.allocation_bps as i32)
         .bind(&b.fiat_anchor_info)
+        .bind(email)
+        .bind(&verification_token)
         .fetch_one(&mut *tx)
         .await
         {
-            Ok(row) => row,
+            Ok(row) => {
+                if !email.is_empty() {
+                    let email_addr = email.to_string();
+                    let token = verification_token.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::email::send_verification_email(&email_addr, &token).await;
+                    });
+                }
+                row
+            }
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1384,7 +1409,7 @@ async fn update_plan(
     };
 
     let previous_beneficiaries = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit FROM beneficiaries WHERE plan_id = $1 ORDER BY id"
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, email, verification_status, verification_token FROM beneficiaries WHERE plan_id = $1 ORDER BY id"
     )
     .bind(plan_id)
     .fetch_all(&mut *tx)
@@ -1568,7 +1593,7 @@ async fn update_plan(
     };
 
     let beneficiaries = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit FROM beneficiaries WHERE plan_id = $1"
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, email, verification_status, verification_token FROM beneficiaries WHERE plan_id = $1"
     )
     .bind(plan_id)
     .fetch_all(&state.db_pool)
@@ -2571,6 +2596,8 @@ async fn get_plan_statistics(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PlanStatisticsQuery>,
 ) -> impl IntoResponse {
+    let pool = state.read_pool.as_ref().unwrap_or(&state.db_pool);
+
     if let (Some(start), Some(end)) = (query.start_date, query.end_date) {
         if start > end {
             return (
@@ -2613,7 +2640,7 @@ async fn get_plan_statistics(
 
     let summary = match summary_builder
         .build_query_as::<PlanStatisticsSummaryRow>()
-        .fetch_one(&state.db_pool)
+        .fetch_one(pool)
         .await
     {
         Ok(row) => row,
@@ -2633,7 +2660,7 @@ async fn get_plan_statistics(
 
     let by_status = match status_builder
         .build_query_as::<PlanStatusCount>()
-        .fetch_all(&state.db_pool)
+        .fetch_all(pool)
         .await
     {
         Ok(rows) => rows,
@@ -2656,7 +2683,7 @@ async fn get_plan_statistics(
 
     let locked_value_by_asset = match locked_builder
         .build_query_as::<AssetLockedValue>()
-        .fetch_all(&state.db_pool)
+        .fetch_all(pool)
         .await
     {
         Ok(rows) => rows,
@@ -3371,7 +3398,8 @@ async fn trigger_payout(
     // 5. Load beneficiaries for the plan
     let beneficiaries_rows = match sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
@@ -4264,7 +4292,8 @@ pub async fn get_plan_report(
 
     // 2. Fetch beneficiaries
     let beneficiary_rows = match sqlx::query_as::<_, BeneficiaryRow>(
-        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit \
+        "SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit, \
+          email, verification_status, verification_token \
           FROM beneficiaries WHERE plan_id = $1 ORDER BY allocation_bps DESC",
     )
     .bind(plan_id)
@@ -5099,7 +5128,8 @@ async fn claim_plan(
     // 4. Load beneficiaries and check KYC approval status
     let beneficiaries_rows = match sqlx::query_as::<_, BeneficiaryRow>(
         r#"
-        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit
+        SELECT id, plan_id, wallet_address, allocation_bps, fiat_anchor_info, fiat_daily_limit,
+               email, verification_status, verification_token
         FROM beneficiaries
         WHERE plan_id = $1
         "#,
@@ -5869,6 +5899,54 @@ pub fn encrypt_will_document(
         ciphertext.push(byte ^ key[i % key.len()] ^ nonce[i % nonce.len()]);
     }
     Ok(ciphertext)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyBeneficiaryQuery {
+    pub token: String,
+}
+
+/// Verifies beneficiary identity via secure token sent by email (Issue #1129).
+async fn verify_beneficiary(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<VerifyBeneficiaryQuery>,
+) -> impl IntoResponse {
+    let token = query.token.trim();
+    if token.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Verification token is required" })),
+        )
+            .into_response();
+    }
+
+    let result = sqlx::query(
+        "UPDATE beneficiaries SET verification_status = 'VERIFIED', verification_token = NULL WHERE verification_token = $1 RETURNING id"
+    )
+    .bind(token)
+    .fetch_optional(&state.db_pool)
+    .await;
+
+    match result {
+        Ok(Some(_)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "message": "Beneficiary identity successfully verified" })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Invalid or expired verification token" })),
+        )
+            .into_response(),
+        Err(e) => {
+            error!(error = %e, "Failed to verify beneficiary");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Database error: {}", e) })),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[cfg(test)]
