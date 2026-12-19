@@ -26,6 +26,7 @@ export function CrossChainDepositSection({
   amount,
   onAmountChange,
   onBridgeComplete,
+  planId,
 }: CrossChainDepositSectionProps) {
   const { address: stellarAddress, isConnected, openModal } = useWallet();
   const [sourceChain, setSourceChain] = useState<OriginChainId>("ETH");
@@ -38,12 +39,6 @@ export function CrossChainDepositSection({
     memo_type: string;
   } | null>(null);
   const [depositLoading, setDepositLoading] = useState(false);
-
-  useEffect(() => {
-    if (transferId) {
-      onBridgeComplete?.(transferId);
-    }
-  }, [transferId, onBridgeComplete]);
 
   useEffect(() => {
     if (!planId) return;

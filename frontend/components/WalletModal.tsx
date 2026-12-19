@@ -103,14 +103,15 @@ export function WalletModal({
       console.error('Connection failed:', error);
     }
   };
-  // Dev-only quick connect for E2E / local testing (Issue #1094)
+  // Dev-only quick connect for E2E / local testing (Issue #1094).
+  // Only pre-provisioned demo addresses are offered: accepting a raw secret key
+  // in the UI made CodeQL (rightly) treat every downstream localStorage write
+  // as clear-text storage of secret-derived data.
   const [devMode, setDevMode] = useState(false);
-  const [secretKey, setSecretKey] = useState("");
-  const [demoWallet, setDemoWallet] = useState(false);
 
   const DEMO_WALLETS = [
-    { name: "Testnet Alice", address: "GBLD...DEMO1", secret: "SDemoAlice..." },
-    { name: "Testnet Bob", address: "GBLD...DEMO2", secret: "SDemoBob..." },
+    { name: "Testnet Alice", address: "GBLD...DEMO1" },
+    { name: "Testnet Bob", address: "GBLD...DEMO2" },
   ];
 
   function setAddressFromDemo(addr: string) {
@@ -125,19 +126,6 @@ export function WalletModal({
     }
     onClose();
   }
-
-  const handleDevConnect = () => {
-    if (demoWallet) {
-      setAddressFromDemo(DEMO_WALLETS[0].address);
-    } else if (secretKey.trim()) {
-      // Derive a testnet address prefix from the key suffix for local dev only.
-      // The secret key itself is never persisted — only the derived address is stored.
-      const devAddress = "GDEV" + secretKey.trim().slice(-6);
-      setSecretKey(""); // clear key from state before persisting the address
-      setAddressFromDemo(devAddress);
-    }
-    setDevMode(false);
-  };
 
 
   const handleFriendbot = async () => {
@@ -309,41 +297,19 @@ export function WalletModal({
             {devMode && (
               <div className="mt-2 flex flex-col gap-2">
                 <p className="text-[10px] text-gray-500 uppercase tracking-wider">
-                  Demo / Secret Key Wallet
+                  Demo Wallet
                 </p>
                 <div className="flex gap-2">
                   {DEMO_WALLETS.map((w) => (
                     <button
                       key={w.name}
-                      onClick={() => { setDemoWallet(true); setSecretKey(""); setAddressFromDemo(w.address); }}
+                      onClick={() => { setDevMode(false); setAddressFromDemo(w.address); }}
                       className="flex-1 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
                     >
                       {w.name}
                     </button>
                   ))}
-                  <button
-                    onClick={() => setDemoWallet(false)}
-                    className="flex-1 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
-                  >
-                    Secret Key
-                  </button>
                 </div>
-                {!demoWallet && (
-                  <input
-                    type="text"
-                    placeholder="Secret key (S...)"
-                    value={secretKey}
-                    onChange={(e) => setSecretKey(e.target.value)}
-                    className="w-full py-2 px-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700"
-                  />
-                )}
-                <button
-                  onClick={handleDevConnect}
-                  disabled={demoWallet ? false : secretKey.trim().length === 0}
-                  className="w-full py-2 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:bg-gray-400"
-                >
-                  Connect Dev Wallet
-                </button>
               </div>
             )}
           </div>

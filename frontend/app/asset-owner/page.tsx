@@ -264,7 +264,7 @@ function AssetOwnerPageInner() {
             <div className="space-y-2">
               {plans.slice(0, 5).map((plan) => (
                 <Link
-                  key={plan.id}
+                  key={encodeURIComponent(plan.id)}
                   href={`/asset-owner/plans/${encodeURIComponent(plan.id)}`}
                   className="flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 transition-colors group"
                 >
