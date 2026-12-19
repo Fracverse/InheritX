@@ -103,6 +103,42 @@ export function WalletModal({
       console.error('Connection failed:', error);
     }
   };
+  // Dev-only quick connect for E2E / local testing (Issue #1094)
+  const [devMode, setDevMode] = useState(false);
+  const [secretKey, setSecretKey] = useState("");
+  const [demoWallet, setDemoWallet] = useState(false);
+
+  const DEMO_WALLETS = [
+    { name: "Testnet Alice", address: "GBLD...DEMO1", secret: "SDemoAlice..." },
+    { name: "Testnet Bob", address: "GBLD...DEMO2", secret: "SDemoBob..." },
+  ];
+
+  function setAddressFromDemo(addr: string) {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("inheritx_wallet_address", addr);
+      localStorage.setItem("inheritx_wallet_id", "dev-demo");
+      window.dispatchEvent(
+        new CustomEvent("stellar-wallet:address-change", {
+          detail: { address: addr },
+        }),
+      );
+    }
+    onClose();
+  }
+
+  const handleDevConnect = () => {
+    if (demoWallet) {
+      setAddressFromDemo(DEMO_WALLETS[0].address);
+    } else if (secretKey.trim()) {
+      // Derive a testnet address prefix from the key suffix for local dev only.
+      // The secret key itself is never persisted — only the derived address is stored.
+      const devAddress = "GDEV" + secretKey.trim().slice(-6);
+      setSecretKey(""); // clear key from state before persisting the address
+      setAddressFromDemo(devAddress);
+    }
+    setDevMode(false);
+  };
+
 
   const handleFriendbot = async () => {
     if (!currentWallet) {
@@ -259,6 +295,59 @@ export function WalletModal({
           </div>
         )}
 
+
+        {/* Dev quick-connect (Issue #1094) */}
+        {process.env.NODE_ENV !== "production" && !currentWallet && (
+          <div className="mb-4 border-t border-gray-200 pt-4">
+            <button
+              onClick={() => setDevMode(!devMode)}
+              className="w-full py-2 rounded-lg border border-gray-200 bg-gray-50 text-gray-600 text-sm font-medium flex items-center justify-between px-3"
+            >
+              <span>Developer Tools (dev only)</span>
+              <span>{devMode ? "Hide" : "Show"}</span>
+            </button>
+            {devMode && (
+              <div className="mt-2 flex flex-col gap-2">
+                <p className="text-[10px] text-gray-500 uppercase tracking-wider">
+                  Demo / Secret Key Wallet
+                </p>
+                <div className="flex gap-2">
+                  {DEMO_WALLETS.map((w) => (
+                    <button
+                      key={w.name}
+                      onClick={() => { setDemoWallet(true); setSecretKey(""); setAddressFromDemo(w.address); }}
+                      className="flex-1 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
+                    >
+                      {w.name}
+                    </button>
+                  ))}
+                  <button
+                    onClick={() => setDemoWallet(false)}
+                    className="flex-1 py-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
+                  >
+                    Secret Key
+                  </button>
+                </div>
+                {!demoWallet && (
+                  <input
+                    type="text"
+                    placeholder="Secret key (S...)"
+                    value={secretKey}
+                    onChange={(e) => setSecretKey(e.target.value)}
+                    className="w-full py-2 px-2 rounded-lg border border-gray-200 bg-white text-xs text-gray-700"
+                  />
+                )}
+                <button
+                  onClick={handleDevConnect}
+                  disabled={demoWallet ? false : secretKey.trim().length === 0}
+                  className="w-full py-2 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:bg-gray-400"
+                >
+                  Connect Dev Wallet
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         {/* Friendbot section */}
         {currentWallet && lowBalance && isCorrectNetwork && (
           <div className="mb-6 space-y-3">

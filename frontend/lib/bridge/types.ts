@@ -15,6 +15,12 @@ export interface BridgeStep {
   label: string;
   status: BridgeStepStatus;
   detail?: string;
+  /** Transaction hash for the step, if available. */
+  txHash?: string;
+  /** Origin chain id, used to build the explorer link. */
+  chainId?: OriginChainId | "stellar";
+  /** Pre-computed explorer URL to view the transaction (when txHash present). */
+  explorerUrl?: string;
 }
 
 export interface OriginChain {
