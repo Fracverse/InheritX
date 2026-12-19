@@ -3209,8 +3209,15 @@ impl InheritanceContract {
         }
     }
 
-    /// Get vested (claimable) amount for a beneficiary from its vesting schedule.
+    /// Get vesting exit settlement amount for a beneficiary
     fn get_vesting_exit_settlement(env: &Env, plan_id: u64, beneficiary_index: u32) -> u64 {
+        let settle_key = DataKey::Ves(plan_id, beneficiary_index);
+        env.storage().persistent().get(&settle_key).unwrap_or(0u64)
+    }
+
+    /// Get the currently vested (claimable) amount from a vesting schedule.
+    /// Returns 0 if no schedule is stored for this beneficiary.
+    fn get_vested_amount(env: &Env, plan_id: u64, beneficiary_index: u32) -> u64 {
         let key = AuxKey::Vs(plan_id, beneficiary_index);
         let Some(sched) = env
             .storage()
