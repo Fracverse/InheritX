@@ -9,12 +9,13 @@ use axum::{
     http::{header::HeaderName, StatusCode},
     middleware::from_fn,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use base64::Engine as _;
 use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
 // These imports are only used by the PDF report handler
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 #[cfg(feature = "pdf")]
 use axum::{body::Body, http::header};
 use chrono::{DateTime, Utc};
@@ -121,6 +122,20 @@ pub struct ClaimPlanRequest {
 pub struct CancelPlanRequest {
     /// Optional: signed XDR transaction for on-chain deactivation.
     pub signed_transaction: Option<String>,
+}
+
+/// A claim verification credential bound to a beneficiary and plan.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ClaimCredential {
+    pub id: Uuid,
+    pub plan_id: Uuid,
+    pub beneficiary_email: String,
+    pub code_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub used: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 /// A single guardian signature submitted to the emergency unlock aggregator.
@@ -672,6 +687,23 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route_layer(from_fn(jwt_or_signature_auth_middleware));
 
+    // Emergency access routes: require signature authentication (owner/guardian).
+    let emergency_routes = Router::new()
+        .route("/api/emergency/activate", post(activate_emergency))
+        .route("/api/emergency/revoke", post(revoke_emergency))
+        .route("/api/emergency/contacts", post(add_emergency_contact))
+        // Both subpaths share the `{id}` placeholder name: axum's router
+        // rejects the same path shape with two different capture names.
+        .route("/api/emergency/contacts/{id}", get(list_emergency_contacts))
+        .route(
+            "/api/emergency/contacts/{id}",
+            delete(remove_emergency_contact),
+        )
+        .route("/api/emergency/guardians", post(set_emergency_guardians))
+        .route("/api/emergency/approve", post(approve_emergency_request))
+        .route("/api/emergency/audit-logs", get(get_emergency_audit_logs))
+        .route_layer(from_fn(signature_auth_middleware));
+
     // Public or admin routes
     let public_routes = Router::new()
         .route("/api/plans", get(get_plans))
@@ -726,6 +758,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .merge(user_routes)
         .merge(admin_routes)
         .merge(loan_lifecycle_routes)
+        .merge(emergency_routes)
         .merge(plan_ops_routes)
         .merge(will_private_routes)
         .merge(will_public_routes)
@@ -3033,20 +3066,20 @@ fn db_error_response(action: &str, error: sqlx::Error) -> Response {
         .into_response()
 }
 
-/// Verify the ping signature using ed25519.
-/// In a production environment this would verify a cryptographic signature;
-/// for now we accept any non-empty signature.
-fn verify_ping_signature(_owner: &str, signature: &str, _message: &str) -> bool {
-    !signature.is_empty()
-}
-
 // Handler: Ping Plan
+// Binds the proof-of-life ping to the authenticated signer: the requested
+// owner must match the public key established by signature_auth_middleware.
+// This prevents a valid signature from authorizing a ping on someone else's plan.
 async fn ping_plan(
+    Extension(user_context): Extension<UserContext>,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PingRequest>,
 ) -> impl IntoResponse {
-    // 1. Verify signature
-    if !verify_ping_signature(&payload.owner, &payload.signature, &payload.message) {
+    // The signature was already verified cryptographically by
+    // signature_auth_middleware, which bound user_context.user_id to the
+    // signer's public key. Reject any ping whose requested owner is not the
+    // authenticated signer so a signature cannot substitute for authorization.
+    if payload.owner != user_context.user_id {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Invalid signature" })),
@@ -4943,10 +4976,23 @@ async fn claim_plan(
             .into_response();
     }
 
-    // 3. Validate the 2FA/claim code (stub: accept any 6-digit numeric code)
-    // In production this would verify a TOTP code or a one-time code sent to the beneficiary.
+    // 3. Verify the claim code against the credential issued to this
+    //    beneficiary for this plan. Rejects unknown, expired, reused, and
+    //    rate-limited codes with a generic response, auditing without
+    //    logging the secret.
     let code = payload.two_fa_code.trim();
-    if code.len() < 4 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if code.is_empty() || code.len() < 4 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": "Invalid claim verification code" })),
+        )
+            .into_response();
+    }
+    let verified =
+        verify_and_consume_claim_code(&state.db_pool, plan_id, &payload.beneficiary_email, code)
+            .await;
+    if !verified {
+        // Generic response so callers cannot distinguish unknown/expired/used.
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": "Invalid claim verification code" })),
@@ -5146,6 +5192,410 @@ async fn claim_plan(
         .into_response()
 }
 
+// Verify a claim code against the credential issued to a beneficiary for a
+// plan, enforcing expiry, attempt limits, and replay prevention. Returns true
+// only when the code is valid and has not already been consumed. On success
+// the credential is marked used; on failure the attempt counter is bumped.
+async fn verify_and_consume_claim_code(
+    pool: &sqlx::PgPool,
+    plan_id: Uuid,
+    beneficiary_email: &str,
+    code: &str,
+) -> bool {
+    let row = match sqlx::query_as::<_, ClaimCredential>(
+        r#"
+        SELECT id, plan_id, beneficiary_email, code_hash, expires_at, attempts, max_attempts, used, created_at
+        FROM claim_credentials
+        WHERE plan_id = $1 AND beneficiary_email = $2
+        "#,
+    )
+    .bind(plan_id)
+    .bind(beneficiary_email)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(r)) => r,
+        _ => return false,
+    };
+
+    // Replay: already consumed.
+    if row.used {
+        return false;
+    }
+    // Expiration.
+    if Utc::now() > row.expires_at {
+        return false;
+    }
+    // Rate limit: too many attempts.
+    if row.attempts >= row.max_attempts {
+        return false;
+    }
+
+    // Verify the code against the stored hash; never log the secret.
+    let valid = match PasswordHash::new(&row.code_hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(code.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    };
+
+    if valid {
+        let _ = sqlx::query(
+            "UPDATE claim_credentials SET used = TRUE, attempts = attempts + 1 WHERE id = $1",
+        )
+        .bind(row.id)
+        .execute(pool)
+        .await;
+        true
+    } else {
+        let _ = sqlx::query("UPDATE claim_credentials SET attempts = attempts + 1 WHERE id = $1")
+            .bind(row.id)
+            .execute(pool)
+            .await;
+        false
+    }
+}
+
+// ─── Emergency access handlers (Issue #1269) ──────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct ActivateEmergencyRequest {
+    plan_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeEmergencyRequest {
+    plan_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddEmergencyContactRequest {
+    plan_id: Uuid,
+    name: String,
+    email: String,
+    wallet_address: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetEmergencyGuardiansRequest {
+    plan_id: Uuid,
+    guardians: Vec<String>,
+    threshold: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveEmergencyRequest {
+    request_id: Uuid,
+}
+
+/// POST /api/emergency/activate
+async fn activate_emergency(
+    Extension(user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ActivateEmergencyRequest>,
+) -> impl IntoResponse {
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::days(7);
+    let owner_id = user_context.user_id.clone();
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO emergency_access (
+            plan_id, is_active, activated_by, activated_at, expires_at,
+            cooldown_until, withdrawal_limit_percent
+        ) VALUES ($1, TRUE, $2, $3, $4, $5, 100)
+        ON CONFLICT (plan_id) DO UPDATE SET
+            is_active = TRUE,
+            activated_by = EXCLUDED.activated_by,
+            activated_at = EXCLUDED.activated_at,
+            expires_at = EXCLUDED.expires_at,
+            cooldown_until = EXCLUDED.cooldown_until
+        "#,
+    )
+    .bind(payload.plan_id)
+    .bind(owner_id.clone())
+    .bind(now)
+    .bind(expires_at)
+    .bind(now + chrono::Duration::days(7))
+    .execute(&state.db_pool)
+    .await;
+
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (plan_id, action, performed_by, details) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(payload.plan_id)
+    .bind("EMERGENCY_ACTIVATED")
+    .bind(owner_id)
+    .bind(format!(
+        "Emergency access activated for plan {}",
+        payload.plan_id
+    ))
+    .execute(&state.db_pool)
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "activated" })),
+    )
+        .into_response()
+}
+
+/// POST /api/emergency/revoke
+async fn revoke_emergency(
+    Extension(user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RevokeEmergencyRequest>,
+) -> impl IntoResponse {
+    let _ = sqlx::query("UPDATE emergency_access SET is_active = FALSE WHERE plan_id = $1")
+        .bind(payload.plan_id)
+        .execute(&state.db_pool)
+        .await;
+
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (plan_id, action, performed_by, details) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(payload.plan_id)
+    .bind("EMERGENCY_REVOKED")
+    .bind(user_context.user_id)
+    .bind(format!(
+        "Emergency access revoked for plan {}",
+        payload.plan_id
+    ))
+    .execute(&state.db_pool)
+    .await;
+
+    (StatusCode::OK, Json(serde_json::json!({ "success": true }))).into_response()
+}
+
+/// POST /api/emergency/contacts
+async fn add_emergency_contact(
+    Extension(user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AddEmergencyContactRequest>,
+) -> impl IntoResponse {
+    let row = match sqlx::query_as::<_, (Uuid,)>(
+        "INSERT INTO emergency_contacts (plan_id, name, email, wallet_address) VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(payload.plan_id)
+    .bind(&payload.name)
+    .bind(&payload.email)
+    .bind(&payload.wallet_address)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to add contact" })),
+            )
+                .into_response();
+        }
+    };
+
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (plan_id, action, performed_by, details) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(payload.plan_id)
+    .bind("EMERGENCY_CONTACT_ADDED")
+    .bind(user_context.user_id)
+    .bind(format!(
+        "Added emergency contact {} for plan {}",
+        payload.name, payload.plan_id
+    ))
+    .execute(&state.db_pool)
+    .await;
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": row.0,
+            "name": payload.name,
+            "email": payload.email,
+            "wallet_address": payload.wallet_address,
+        })),
+    )
+        .into_response()
+}
+
+/// GET /api/emergency/contacts/{plan_id}
+async fn list_emergency_contacts(
+    Extension(_user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Path(plan_id): Path<Uuid>,
+) -> impl IntoResponse {
+    let rows = match sqlx::query_as::<_, (Uuid, String, String, String, DateTime<Utc>)>(
+        "SELECT id, name, email, wallet_address, added_at FROM emergency_contacts WHERE plan_id = $1 ORDER BY added_at DESC",
+    )
+    .bind(plan_id)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to list contacts" })),
+            )
+                .into_response();
+        }
+    };
+
+    let contacts: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(id, name, email, wallet_address, added_at)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "email": email,
+                "wallet_address": wallet_address,
+                "added_at": added_at.to_rfc3339(),
+            })
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "ok", "data": contacts })),
+    )
+        .into_response()
+}
+
+/// DELETE /api/emergency/contacts/{contact_id}
+async fn remove_emergency_contact(
+    Extension(_user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Path(contact_id): Path<Uuid>,
+) -> impl IntoResponse {
+    let result = sqlx::query("DELETE FROM emergency_contacts WHERE id = $1")
+        .bind(contact_id)
+        .execute(&state.db_pool)
+        .await;
+
+    match result {
+        Ok(r) if r.rows_affected() > 0 => {
+            (StatusCode::OK, Json(serde_json::json!({ "success": true }))).into_response()
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Contact not found" })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/emergency/guardians
+async fn set_emergency_guardians(
+    Extension(user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SetEmergencyGuardiansRequest>,
+) -> impl IntoResponse {
+    if payload.guardians.is_empty() || payload.threshold == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Guardians and threshold are required" })),
+        )
+            .into_response();
+    }
+
+    let _ = sqlx::query("DELETE FROM emergency_guardians WHERE plan_id = $1")
+        .bind(payload.plan_id)
+        .execute(&state.db_pool)
+        .await;
+
+    for g in &payload.guardians {
+        let _ = sqlx::query(
+            "INSERT INTO emergency_guardians (plan_id, wallet_address, is_approved) VALUES ($1, $2, FALSE)",
+        )
+        .bind(payload.plan_id)
+        .bind(g)
+        .execute(&state.db_pool)
+        .await;
+    }
+
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (plan_id, action, performed_by, details) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(payload.plan_id)
+    .bind("EMERGENCY_GUARDIANS_SET")
+    .bind(user_context.user_id)
+    .bind(format!(
+        "Set {} guardians with threshold {} for plan {}",
+        payload.guardians.len(),
+        payload.threshold,
+        payload.plan_id
+    ))
+    .execute(&state.db_pool)
+    .await;
+
+    (StatusCode::OK, Json(serde_json::json!({ "success": true }))).into_response()
+}
+
+/// POST /api/emergency/approve
+async fn approve_emergency_request(
+    Extension(_user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ApproveEmergencyRequest>,
+) -> impl IntoResponse {
+    let result = sqlx::query(
+        "UPDATE emergency_requests SET status = 'APPROVED', approvals_count = approvals_count + 1 WHERE id = $1 AND status = 'PENDING'",
+    )
+    .bind(payload.request_id)
+    .execute(&state.db_pool)
+    .await;
+
+    match result {
+        Ok(r) if r.rows_affected() > 0 => {
+            (StatusCode::OK, Json(serde_json::json!({ "success": true }))).into_response()
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Request not found or already processed" })),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/emergency/audit-logs
+async fn get_emergency_audit_logs(
+    Extension(_user_context): Extension<UserContext>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let rows = match sqlx::query_as::<_, (Uuid, String, String, DateTime<Utc>, Option<String>)>(
+        "SELECT id, action, performed_by, created_at AS timestamp, details FROM audit_logs ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to fetch audit logs" })),
+            )
+                .into_response();
+        }
+    };
+
+    let logs: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(id, action, performed_by, timestamp, details)| {
+            serde_json::json!({
+                "id": id,
+                "action": action,
+                "performed_by": performed_by,
+                "timestamp": timestamp.to_rfc3339(),
+                "details": details,
+            })
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "ok", "data": logs })),
+    )
+        .into_response()
+}
+
 // Handler: POST /api/plans/{id}/cancel
 // Validates ownership via signature auth, marks the plan inactive with status DEACTIVATED.
 // An optional signed_transaction may be provided for on-chain deactivation (forwarded to Stellar).
@@ -5323,6 +5773,52 @@ pub fn encrypt_will_document(
         ciphertext.push(byte ^ key[i % key.len()] ^ nonce[i % nonce.len()]);
     }
     Ok(ciphertext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argon2::password_hash::SaltString;
+    use argon2::PasswordHasher;
+    use rand::thread_rng;
+
+    fn claim_code_ok(code: &str) -> bool {
+        !code.is_empty() && code.len() >= 4 && code.chars().all(|c| c.is_ascii_alphanumeric())
+    }
+
+    #[test]
+    fn accepts_valid_claim_code_formats() {
+        assert!(claim_code_ok("A1b2"));
+        assert!(claim_code_ok("ABCD1234"));
+        assert!(claim_code_ok("z9Z8"));
+    }
+
+    #[test]
+    fn rejects_invalid_claim_code_formats() {
+        assert!(!claim_code_ok(""));
+        assert!(!claim_code_ok("abc")); // too short
+        assert!(!claim_code_ok("ab c")); // space
+        assert!(!claim_code_ok("ab-c")); // punctuation
+        assert!(!claim_code_ok("ab😀cd")); // non-ascii
+    }
+
+    #[test]
+    fn argon2_claim_code_verifies_and_rejects_wrong_code() {
+        let code = "correct-code-42";
+        let salt = SaltString::generate(&mut thread_rng());
+        let encoded = Argon2::default()
+            .hash_password(code.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+
+        let parsed = PasswordHash::new(&encoded).unwrap();
+        assert!(Argon2::default()
+            .verify_password(code.as_bytes(), &parsed)
+            .is_ok());
+        assert!(Argon2::default()
+            .verify_password(b"wrong-code", &parsed)
+            .is_err());
+    }
 }
 
 #[cfg(test)]
