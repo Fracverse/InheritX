@@ -692,12 +692,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/emergency/activate", post(activate_emergency))
         .route("/api/emergency/revoke", post(revoke_emergency))
         .route("/api/emergency/contacts", post(add_emergency_contact))
+        // Both subpaths share the `{id}` placeholder name: axum's router
+        // rejects the same path shape with two different capture names.
+        .route("/api/emergency/contacts/{id}", get(list_emergency_contacts))
         .route(
-            "/api/emergency/contacts/{plan_id}",
-            get(list_emergency_contacts),
-        )
-        .route(
-            "/api/emergency/contacts/{contact_id}",
+            "/api/emergency/contacts/{id}",
             delete(remove_emergency_contact),
         )
         .route("/api/emergency/guardians", post(set_emergency_guardians))
@@ -5562,7 +5561,7 @@ async fn get_emergency_audit_logs(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let rows = match sqlx::query_as::<_, (Uuid, String, String, DateTime<Utc>, Option<String>)>(
-        "SELECT id, action, performed_by, timestamp, details FROM audit_logs ORDER BY timestamp DESC LIMIT 100",
+        "SELECT id, action, performed_by, created_at AS timestamp, details FROM audit_logs ORDER BY created_at DESC LIMIT 100",
     )
     .fetch_all(&state.db_pool)
     .await

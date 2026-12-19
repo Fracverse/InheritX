@@ -3215,28 +3215,6 @@ impl InheritanceContract {
         env.storage().persistent().get(&settle_key).unwrap_or(0u64)
     }
 
-    /// Get the currently vested (claimable) amount from a vesting schedule.
-    /// Returns 0 if no schedule is stored for this beneficiary.
-    fn get_vested_amount(env: &Env, plan_id: u64, beneficiary_index: u32) -> u64 {
-        let key = AuxKey::Vs(plan_id, beneficiary_index);
-        let Some(sched) = env
-            .storage()
-            .persistent()
-            .get::<AuxKey, VestingSchedule>(&key)
-        else {
-            return 0;
-        };
-        let now = env.ledger().timestamp();
-        let elapsed = now.saturating_sub(sched.start_time).min(sched.duration);
-        if sched.duration == 0 {
-            return sched.total_allocatable;
-        }
-        (sched.total_allocatable as u128)
-            .checked_mul(elapsed as u128)
-            .and_then(|v| v.checked_div(sched.duration as u128))
-            .unwrap_or(0) as u64
-    }
-
     pub fn get_claimable_by_priority(
         env: Env,
         plan_id: u64,

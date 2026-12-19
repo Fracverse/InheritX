@@ -36,14 +36,15 @@ CREATE TABLE emergency_guardians (
     PRIMARY KEY (plan_id, wallet_address)
 );
 
-CREATE TABLE IF NOT EXISTS audit_logs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
-    action TEXT NOT NULL,
-    performed_by TEXT NOT NULL,
-    timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    details TEXT
-);
+-- `audit_logs` already exists (created by the admin-management migration), so
+-- extend it with the columns the emergency endpoints write instead of
+-- re-declaring the table. `CREATE TABLE IF NOT EXISTS` is a silent no-op on an
+-- existing table, so a fresh CREATE INDEX on plan_id would have failed against
+-- the pre-existing schema.
+ALTER TABLE audit_logs
+    ADD COLUMN IF NOT EXISTS plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS performed_by TEXT,
+    ADD COLUMN IF NOT EXISTS details TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_plan ON audit_logs(plan_id);
 CREATE INDEX IF NOT EXISTS idx_emergency_requests_plan ON emergency_requests(plan_id);
