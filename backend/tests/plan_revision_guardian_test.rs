@@ -53,6 +53,7 @@ fn app(db: PgPool) -> axum::Router {
         stellar_submit: inheritx_backend::stellar_submit::StellarSubmitClient::new(
             "https://horizon-testnet.stellar.org".to_string(),
         ),
+        read_pool: None,
     });
 
     create_router(state)
