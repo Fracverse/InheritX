@@ -218,7 +218,6 @@ pub enum DataKey {
     Fb(u64, u32),  // (plan_id, index) -> bool
     Tc(u64),       // plan_id -> TriggerConfig
     Ves(u64, u32), // (plan_id, beneficiary_index) -> exit settlement data
-    Vs(u64, u32),  // (plan_id, beneficiary_index) -> VestingSchedule
     // Disputes
     Ndi,     // u64
     Ds(u64), // dispute_id -> DisputeRecord
@@ -253,6 +252,8 @@ pub enum AuxKey {
     Bbl(u64, Address),      // (plan_id, token) -> u64 balance held for this plan
     Btk(u64),               // plan_id -> Vec<Address> of basket tokens
     Bcl(u64, u32, Address), // (plan_id, beneficiary_index, token) -> bool claimed
+    // Vesting schedule (Issue #1278) — moved from DataKey to stay within 50-variant limit
+    Vs(u64, u32), // (plan_id, beneficiary_index) -> VestingSchedule
 }
 
 #[contracttype]
@@ -3192,11 +3193,11 @@ impl InheritanceContract {
 
     /// Check if a beneficiary has an active vesting schedule
     fn has_active_vesting_schedule(env: &Env, plan_id: u64, beneficiary_index: u32) -> bool {
-        let key = DataKey::Vs(plan_id, beneficiary_index);
+        let key = AuxKey::Vs(plan_id, beneficiary_index);
         match env
             .storage()
             .persistent()
-            .get::<DataKey, VestingSchedule>(&key)
+            .get::<AuxKey, VestingSchedule>(&key)
         {
             Some(sched) => {
                 let now = env.ledger().timestamp();
@@ -3210,11 +3211,11 @@ impl InheritanceContract {
 
     /// Get vested (claimable) amount for a beneficiary from its vesting schedule.
     fn get_vesting_exit_settlement(env: &Env, plan_id: u64, beneficiary_index: u32) -> u64 {
-        let key = DataKey::Vs(plan_id, beneficiary_index);
+        let key = AuxKey::Vs(plan_id, beneficiary_index);
         let Some(sched) = env
             .storage()
             .persistent()
-            .get::<DataKey, VestingSchedule>(&key)
+            .get::<AuxKey, VestingSchedule>(&key)
         else {
             return 0;
         };
@@ -4314,7 +4315,7 @@ impl InheritanceContract {
         };
         env.storage()
             .persistent()
-            .set(&DataKey::Vs(plan_id, beneficiary_index), &sched);
+            .set(&AuxKey::Vs(plan_id, beneficiary_index), &sched);
 
         log!(
             &env,
@@ -4333,7 +4334,7 @@ impl InheritanceContract {
     ) -> Option<VestingSchedule> {
         env.storage()
             .persistent()
-            .get(&DataKey::Vs(plan_id, beneficiary_index))
+            .get(&AuxKey::Vs(plan_id, beneficiary_index))
     }
 
     /// Retrieve a specific deactivated plan (User)

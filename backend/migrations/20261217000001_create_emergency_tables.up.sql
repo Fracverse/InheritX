@@ -36,7 +36,7 @@ CREATE TABLE emergency_guardians (
     PRIMARY KEY (plan_id, wallet_address)
 );
 
-CREATE TABLE audit_logs (
+CREATE TABLE IF NOT EXISTS audit_logs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     plan_id UUID REFERENCES plans(id) ON DELETE SET NULL,
     action TEXT NOT NULL,
@@ -45,5 +45,5 @@ CREATE TABLE audit_logs (
     details TEXT
 );
 
-CREATE INDEX idx_audit_logs_plan ON audit_logs(plan_id);
-CREATE INDEX idx_emergency_requests_plan ON emergency_requests(plan_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_plan ON audit_logs(plan_id);
+CREATE INDEX IF NOT EXISTS idx_emergency_requests_plan ON emergency_requests(plan_id);
