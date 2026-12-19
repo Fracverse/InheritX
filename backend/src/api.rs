@@ -3196,6 +3196,7 @@ struct UploadGeneticRequest {
 
 #[derive(Debug, Deserialize)]
 struct InviteFamilyRequest {
+    #[allow(dead_code)]
     invitee_email: String,
 }
 
