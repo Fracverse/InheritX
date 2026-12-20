@@ -320,11 +320,7 @@ pub async fn get_optimization_recommendation(
     let recommended = rebalance(&baseline);
     let expected_return = portfolio_return(&recommended);
     let risk_score = portfolio_risk(&recommended);
-    let amount_usd: f64 = row
-        .amount
-        .to_string()
-        .parse()
-        .unwrap_or(1000.0);
+    let amount_usd: f64 = row.amount.to_string().parse().unwrap_or(1000.0);
     let projected = project(amount_usd, expected_return);
     let confidence = (1.0 - risk_score).clamp(0.5, 0.95);
     let reasoning =
@@ -404,7 +400,10 @@ pub async fn get_custom_projection(
     Json(body): Json<CustomProjectionRequest>,
 ) -> Response {
     if body.allocations.is_empty() {
-        return err(StatusCode::UNPROCESSABLE_ENTITY, "allocations must not be empty");
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "allocations must not be empty",
+        );
     }
 
     let total: f64 = body.allocations.iter().map(|a| a.current_percentage).sum();
