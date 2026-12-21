@@ -41,7 +41,7 @@ use crate::stellar_submit::{StellarSubmitClient, StellarSubmitError};
 use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
-use crate::{admin_ops, kyc_documents, plan_ops, will_documents};
+use crate::{admin_ops, ai_optimization, kyc_documents, plan_ops, will_documents};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanBeneficiary {
@@ -765,9 +765,27 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(faucet_fund_post).get(faucet_fund_get),
         )
         .route("/ws/kyc", get(ws_handler));
+    // AI recommendation and projection routes (issue #1271).
+    // Require JWT or wallet-signature authentication.
+    let ai_routes = Router::new()
+        .route(
+            "/api/ai/optimize/{plan_id}",
+            get(ai_optimization::get_optimization_recommendation),
+        )
+        .route(
+            "/api/ai/optimize/{plan_id}/custom",
+            post(ai_optimization::get_custom_projection),
+        )
+        .route(
+            "/api/ai/recommendations/{id}/respond",
+            post(ai_optimization::respond_to_recommendation),
+        )
+        .route_layer(from_fn(jwt_or_signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
         .merge(admin_routes)
+        .merge(ai_routes)
         .merge(loan_lifecycle_routes)
         .merge(emergency_routes)
         .merge(plan_ops_routes)
