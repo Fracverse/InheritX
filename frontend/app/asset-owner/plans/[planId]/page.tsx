@@ -153,6 +153,12 @@ export default function PlanDetailPage() {
           <Edit3 size={12} /> Edit Plan
         </Link>
         <Link
+          href={`/asset-owner/plans/${encodeURIComponent(plan.id)}/execution`}
+          className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-white/5 text-slate-300 border border-white/10 hover:bg-white/10 transition-colors"
+        >
+          <Activity size={12} /> Execution Status
+        </Link>
+        <Link
           href="/asset-owner/ping"
           className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-yellow-500/10 text-yellow-400 border border-yellow-500/20 hover:bg-yellow-500/20 transition-colors"
         >

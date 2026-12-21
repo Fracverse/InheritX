@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useWallet } from "@/context/WalletContext";
 import { plansAPI, type Plan } from "@/app/lib/api/plans";
 import { getPlans, useMockData } from "@/lib/api/dataSource";
@@ -279,6 +280,12 @@ function PlanClaimCard({ initialPlan, onSuccess }: PlanClaimCardProps) {
         <div className="text-xs text-gray-500 space-y-1">
           <p>Distribution: {currentPlan.distribution_method || "Automatic splitting via smart contract"}</p>
           <p>Owner: {formatAddress(currentPlan.owner_address || currentPlan.user_id)}</p>
+          <Link
+            href={`/asset-owner/plans/${encodeURIComponent(currentPlan.id)}/execution`}
+            className="inline-block text-primary hover:underline"
+          >
+            View execution status
+          </Link>
         </div>
 
         <button

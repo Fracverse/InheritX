@@ -8,6 +8,7 @@ pub mod compliance;
 pub mod config;
 pub mod db;
 pub mod email;
+pub mod execution_status;
 pub mod inactivity_watchdog;
 
 pub mod kyc_documents;
