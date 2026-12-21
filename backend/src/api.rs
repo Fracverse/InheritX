@@ -726,6 +726,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/plans/{id}/trigger-info",
             get(crate::loan_lifecycle::get_trigger_info),
         )
+        .route(
+            "/api/plans/{id}/execution-status",
+            get(crate::execution_status::get_execution_status),
+        )
         .route("/api/anchor/payout-status", get(get_anchor_payouts))
         .route("/api/anchor/fees", get(get_anchor_fees))
         .route("/api/lending/current-rate", get(get_current_lending_rate))
@@ -1665,7 +1669,7 @@ const MAX_GUARDIAN_UNLOCK_THRESHOLD: u32 = 5;
 /// Number of distinct guardian signatures required to submit the on-chain
 /// emergency unlock. Operators can override the 2-of-N default with
 /// `GUARDIAN_UNLOCK_THRESHOLD`.
-fn guardian_unlock_threshold() -> u32 {
+pub(crate) fn guardian_unlock_threshold() -> u32 {
     std::env::var("GUARDIAN_UNLOCK_THRESHOLD")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())

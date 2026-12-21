@@ -136,6 +136,87 @@ export interface TriggerInfo {
   outstanding_loans: Array<{ pool: string; amount: string; status: string }>;
 }
 
+export type ExecutionStageState =
+  | "pending"
+  | "in_progress"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export interface ExecutionStage {
+  id: string;
+  label: string;
+  state: ExecutionStageState;
+  detail: string;
+}
+
+export interface ExecutionFailure {
+  code: string;
+  explanation: string;
+  action: string;
+  /** Who has to act before the step can be attempted again. */
+  retry: "automatic" | "manual" | "support";
+}
+
+export type TransferState =
+  | "pending"
+  | "processing"
+  | "awaiting_confirmation"
+  | "confirmed"
+  | "failed";
+
+export interface ExecutionTransfer {
+  id: string;
+  beneficiary_address: string;
+  amount: string;
+  payout_type: string;
+  state: TransferState;
+  /** Stellar transaction hash, or the anchor's reference for fiat payouts. */
+  transaction_reference: string | null;
+  created_at: string;
+  confirmed_at: string | null;
+  failure: ExecutionFailure | null;
+}
+
+/** Mirrors `ExecutionStatus` in backend/src/execution_status.rs. */
+export interface ExecutionStatus {
+  plan_id: string;
+  plan_status: string;
+  overall: "monitoring" | "in_progress" | "completed" | "failed" | "cancelled";
+  stages: ExecutionStage[];
+  grace_period: {
+    duration_seconds: number;
+    ends_at: string | null;
+    remaining_seconds: number;
+  };
+  approvals: {
+    guardians: { collected: number; required: number; outstanding: number };
+    emergency_requests: Array<{
+      request_id: string;
+      collected: number;
+      required: number;
+      outstanding: number;
+      created_at: string;
+    }>;
+  };
+  assets: Array<{
+    token_address: string;
+    amount: string;
+    accrued_yield: string;
+    outstanding_loaned: string;
+    eligible: boolean;
+  }>;
+  transaction: {
+    hash: string | null;
+    confirmed: boolean;
+    attempts: number;
+    started_at: string | null;
+    failure: ExecutionFailure | null;
+  };
+  transfers: ExecutionTransfer[];
+  generated_at: string;
+}
+
 export class PlansAPI {
   /**
    * Create a new plan
@@ -279,6 +360,19 @@ export class PlansAPI {
     return apiClient.get<{ status: string; data: TriggerInfo }>(
       `/api/plans/${planId}/trigger-info`
     );
+  }
+
+  /**
+   * Get succession progress, from trigger evaluation to asset transfer
+   */
+  async getExecutionStatus(planId: string): Promise<ExecutionStatus> {
+    const response = await apiClient.get<ApiResponse<ExecutionStatus>>(
+      `/api/plans/${encodeURIComponent(planId)}/execution-status`
+    );
+    if (!response.data) {
+      throw new Error("The server returned no execution status.");
+    }
+    return response.data;
   }
 
   /**
