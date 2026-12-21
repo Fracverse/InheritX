@@ -39,6 +39,27 @@ pub fn canonical_signed_payload(timestamp: i64, body: &str) -> String {
     format!("{timestamp}.{body}")
 }
 
+/// Digest that SEP-53 wallets (e.g. Freighter) sign for a text message, in
+/// place of the message itself.
+fn sep53_digest(message: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"Stellar Signed Message:\n");
+    hasher.update(message.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Verifies a signature over the canonical payload, made either directly or
+/// through a wallet's SEP-53 `signMessage`.
+fn verify_payload_signature(
+    key: &VerifyingKey,
+    payload: &str,
+    signature: &Signature,
+) -> Result<(), AuthError> {
+    key.verify(payload.as_bytes(), signature)
+        .or_else(|_| key.verify(&sep53_digest(payload), signature))
+        .map_err(|_| AuthError::InvalidSignature)
+}
+
 /// Stable SHA-256 fingerprint of a raw signature.
 fn signature_fingerprint(signature: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -341,9 +362,7 @@ pub async fn signature_auth_middleware(
     // The timestamp is part of the signed payload, so a valid signature
     // proves the caller intended this exact timestamp (and body).
     let canonical_payload = canonical_signed_payload(timestamp, &body_str);
-    verifying_key
-        .verify(canonical_payload.as_bytes(), &signature)
-        .map_err(|_| AuthError::InvalidSignature)?;
+    verify_payload_signature(&verifying_key, &canonical_payload, &signature)?;
 
     // Invariant: verify-then-nonce. The signature must authenticate the
     // timestamp and body *before* either the timestamp window is evaluated or
@@ -427,6 +446,16 @@ mod tests {
             "second use of the same signature must be rejected as a replay"
         );
         assert!(is_signature_processed(&signature));
+    }
+
+    #[test]
+    fn sep53_wallet_signatures_are_accepted_for_the_same_payload_only() {
+        let key = SigningKey::generate(&mut rand::thread_rng());
+        let payload = canonical_signed_payload(1_700_000_000, "{}");
+        let signature = key.sign(&sep53_digest(&payload));
+
+        assert!(verify_payload_signature(&key.verifying_key(), &payload, &signature).is_ok());
+        assert!(verify_payload_signature(&key.verifying_key(), "tampered", &signature).is_err());
     }
 
     #[test]

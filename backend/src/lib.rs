@@ -2,6 +2,7 @@ pub mod admin_ops;
 pub mod ai_optimization;
 pub mod api;
 pub mod auth;
+pub mod business_access;
 pub mod cache;
 pub mod compliance;
 pub mod config;
