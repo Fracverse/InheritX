@@ -41,7 +41,7 @@ use crate::stellar_submit::{StellarSubmitClient, StellarSubmitError};
 use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
-use crate::{admin_ops, ai_optimization, kyc_documents, plan_ops, will_documents};
+use crate::{admin_ops, ai_optimization, business_access, kyc_documents, plan_ops, will_documents};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanBeneficiary {
@@ -782,8 +782,32 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route_layer(from_fn(jwt_or_signature_auth_middleware));
 
+    // Business collaborator access management. Wallet signature only; handlers
+    // enforce the caller's role within the business.
+    let business_access_routes = Router::new()
+        .route("/api/business-access", get(business_access::get_access))
+        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses/{id}/collaborators",
+            post(business_access::invite_collaborator),
+        )
+        .route(
+            "/api/businesses/{id}/invitation/accept",
+            post(business_access::accept_invitation),
+        )
+        .route(
+            "/api/businesses/{id}/collaborators/{collaborator_id}/role",
+            put(business_access::change_role),
+        )
+        .route(
+            "/api/businesses/{id}/collaborators/{collaborator_id}",
+            delete(business_access::revoke_collaborator),
+        )
+        .route_layer(from_fn(signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
+        .merge(business_access_routes)
         .merge(admin_routes)
         .merge(ai_routes)
         .merge(loan_lifecycle_routes)
@@ -1695,7 +1719,7 @@ fn guardian_allowlist() -> Option<HashSet<String>> {
 
 /// Accepts either a Stellar `G…` account strkey or a hex-encoded ed25519
 /// public key, returning the raw key bytes and its canonical `G…` form.
-fn decode_guardian_public_key(raw: &str) -> Result<([u8; 32], String), String> {
+pub(crate) fn decode_guardian_public_key(raw: &str) -> Result<([u8; 32], String), String> {
     let value = raw.trim();
     if value.is_empty() {
         return Err("guardian public key is required".to_string());
