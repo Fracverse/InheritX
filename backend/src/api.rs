@@ -560,6 +560,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/plans/{id}/claim", post(claim_plan))
         .route("/api/plans/ping", post(ping_plan))
         .route("/api/plans/payout", post(trigger_payout))
+        .route(
+            "/api/businesses/{business_id}/succession-draft",
+            get(get_business_succession_draft)
+                .put(save_business_succession_draft)
+                .delete(delete_business_succession_draft),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans",
+            post(create_business_succession_plan),
+        )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
         .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))
@@ -1111,6 +1121,219 @@ fn add_plan_cache_headers(
                 .headers_mut()
                 .insert(HeaderName::from_static(name), value);
         }
+    }
+}
+
+async fn authorize_business_draft_owner(
+    state: &AppState,
+    business_id: Uuid,
+    wallet: &str,
+) -> Result<(), StatusCode> {
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_collaborators WHERE business_id = $1 AND wallet_address = $2 AND role = 'owner' AND status = 'active')")
+        .bind(business_id).bind(wallet).fetch_one(&state.db_pool).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+async fn get_business_succession_draft(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
+        return status.into_response();
+    }
+    match sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT draft FROM business_succession_drafts WHERE business_id = $1 AND owner_wallet = $2",
+    )
+    .bind(business_id)
+    .bind(wallet)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(draft)) => Json(draft).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn save_business_succession_draft(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(draft): Json<serde_json::Value>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
+        return status.into_response();
+    }
+    if !draft.is_object() || draft.to_string().len() > 100_000 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match sqlx::query("INSERT INTO business_succession_drafts(owner_wallet, business_id, draft) VALUES($1, $2, $3) ON CONFLICT(owner_wallet, business_id) DO UPDATE SET draft = EXCLUDED.draft, updated_at = now()")
+        .bind(&wallet).bind(business_id).bind(&draft).execute(&state.db_pool).await {
+        Ok(_) => Json(draft).into_response(), Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn delete_business_succession_draft(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
+        return status.into_response();
+    }
+    match sqlx::query(
+        "DELETE FROM business_succession_drafts WHERE business_id = $1 AND owner_wallet = $2",
+    )
+    .bind(business_id)
+    .bind(wallet)
+    .execute(&state.db_pool)
+    .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn create_business_succession_plan(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
+        return status.into_response();
+    }
+    if !valid_business_succession_payload(&payload) {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    for value in payload
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .expect("validated assets")
+    {
+        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        };
+        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
+            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
+            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        if !eligible {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+    }
+    match sqlx::query_scalar::<_, Uuid>("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
+        .bind(&wallet).bind(business_id).bind(&payload).fetch_one(&state.db_pool).await {
+        Ok(id) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
+    let Some(assets) = payload.get("assets").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let Some(successors) = payload
+        .get("successors")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let valid_condition = payload
+        .get("condition")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let valid_successors = successors.iter().all(|item| {
+        item.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+            && item
+                .get("email")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.contains('@'))
+            && item
+                .get("allocation")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|value| (1..=100).contains(&value))
+    });
+    let total: i64 = successors
+        .iter()
+        .map(|item| {
+            item.get("allocation")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+        })
+        .sum();
+    let mut emails = std::collections::HashSet::new();
+    let unique_emails = successors.iter().all(|item| {
+        item.get("email")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|email| emails.insert(email.to_lowercase()))
+    });
+    let valid_guardians = payload
+        .get("guardianCount")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|count| (1..=5).contains(&count));
+    !successors.is_empty()
+        && valid_successors
+        && unique_emails
+        && valid_guardians
+        && valid_condition
+        && total == 100
+        && payload.to_string().len() <= 100_000
+        && assets.iter().all(serde_json::Value::is_string)
+}
+
+#[cfg(test)]
+mod business_succession_payload_tests {
+    use super::valid_business_succession_payload;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_complete_successor_allocations_and_conditions() {
+        let payload = json!({"assets": ["asset-1"], "successors": [
+            {"name": "A", "email": "a@example.test", "allocation": 60},
+            {"name": "B", "email": "b@example.test", "allocation": 40}
+        ], "condition": "owner_death", "guardianCount": 1});
+        assert!(valid_business_succession_payload(&payload));
+    }
+
+    #[test]
+    fn rejects_missing_successors_invalid_email_or_unbalanced_allocations() {
+        assert!(!valid_business_succession_payload(
+            &json!({"assets": [], "successors": [], "condition": "owner_death"})
+        ));
+        assert!(!valid_business_succession_payload(
+            &json!({"assets": [], "successors": [{"name":"A","email":"bad","allocation":100}], "condition":"owner_death"})
+        ));
+        assert!(!valid_business_succession_payload(
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":90}], "condition":"owner_death"})
+        ));
+        assert!(!valid_business_succession_payload(
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":50},{"name":"B","email":"A@b.test","allocation":50}], "condition":"owner_death", "guardianCount":1})
+        ));
     }
 }
 
