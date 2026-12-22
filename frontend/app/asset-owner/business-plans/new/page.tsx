@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import { StrKey } from "@stellar/stellar-sdk";
 import { useWallet } from "@/context/WalletContext";
 
@@ -94,6 +95,7 @@ function validConditions(draft: Draft) {
 }
 
 export default function BusinessPlanWizardPage() {
+  const router = useRouter();
   const { address, signMessage } = useWallet();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
