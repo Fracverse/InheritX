@@ -233,6 +233,36 @@ async fn will_document_routes_are_registered() {
 }
 
 #[tokio::test]
+async fn business_successor_and_invitation_routes_require_wallet_auth() {
+    let business_id = uuid::Uuid::new_v4();
+    let plan_id = uuid::Uuid::new_v4();
+    let successor_id = uuid::Uuid::new_v4();
+    let app = setup_app();
+    for (method, uri) in [
+        (
+            "GET",
+            format!("/api/businesses/{business_id}/succession-plans/{plan_id}/successors"),
+        ),
+        (
+            "POST",
+            format!("/api/businesses/{business_id}/succession-plans/{plan_id}/successors"),
+        ),
+        (
+            "PUT",
+            format!("/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}"),
+        ),
+        (
+            "DELETE",
+            format!("/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}/invitations"),
+        ),
+        ("POST", "/api/succession-invitations/respond".to_string()),
+    ] {
+        let response = status(app.clone(), request(method, &uri, None, None)).await;
+        assert_eq!(response, StatusCode::UNAUTHORIZED, "{method} {uri} must be registered");
+    }
+}
+
+#[tokio::test]
 async fn kyc_upload_rejects_invalid_multipart_without_storage() {
     let app = setup_app();
     let boundary = "inheritx-test-boundary";
