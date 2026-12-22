@@ -91,6 +91,22 @@ export class BusinessAssetsAPI {
     return { headers: await walletHeaders(signer), retry: false as const };
   }
 
+  async listBusinessAssets(businessId: string, signer: AssetSigner): Promise<BusinessAsset[]> {
+    const response = await this.client.get<ApiResponse<BusinessAsset[]>>(
+      `/api/businesses/${encodeURIComponent(businessId)}/assets`, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset list.");
+    return response.data;
+  }
+
+  async createBusinessAsset(businessId: string, input: Omit<BusinessAsset, "id" | "business_id" | "business_name" | "registered_by" | "verification_status" | "verified_at" | "valued_at" | "created_at" | "updated_at" | "documents" | "plans" | "can_remove">, signer: AssetSigner): Promise<BusinessAsset> {
+    const response = await this.client.post<ApiResponse<BusinessAsset>>(
+      `/api/businesses/${encodeURIComponent(businessId)}/assets`, input, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset data.");
+    return response.data;
+  }
+
   async getAsset(assetId: string, signer: AssetSigner): Promise<BusinessAsset> {
     const response = await this.client.get<ApiResponse<BusinessAsset>>(
       `/api/business-assets/${encodeURIComponent(assetId)}`,
@@ -105,6 +121,28 @@ export class BusinessAssetsAPI {
       `/api/business-assets/${encodeURIComponent(assetId)}`,
       await this.signedConfig(signer),
     );
+  }
+
+  async updateBusinessAsset(assetId: string, input: Parameters<BusinessAssetsAPI["createBusinessAsset"]>[1], signer: AssetSigner): Promise<BusinessAsset> {
+    const response = await this.client.put<ApiResponse<BusinessAsset>>(
+      `/api/business-assets/${encodeURIComponent(assetId)}`, input, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset data.");
+    return response.data;
+  }
+
+  async uploadDocument(assetId: string, file: File, signer: AssetSigner): Promise<BusinessAssetDocument> {
+    if (file.size === 0 || file.size > 10 * 1024 * 1024) throw new Error("Choose a document up to 10 MB.");
+    if (!["application/pdf", "image/jpeg", "image/png"].includes(file.type)) throw new Error("Upload a PDF, JPEG, or PNG document.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ""; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await this.client.post<ApiResponse<BusinessAssetDocument>>(
+      `/api/business-assets/${encodeURIComponent(assetId)}/documents`,
+      { document_type: "supporting_evidence", filename: file.name, content_type: file.type, content_base64: btoa(binary) },
+      await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no document data.");
+    return response.data;
   }
 
   async downloadDocument(
