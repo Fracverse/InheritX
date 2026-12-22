@@ -277,7 +277,7 @@ fn not_found(message: &'static str) -> AccessError {
 
 /// Canonical `G…` wallet of the signer. The signature middleware passes the
 /// `X-Public-Key` header through verbatim, and its hex has several spellings.
-fn caller_wallet(ctx: &UserContext) -> Result<String, AccessError> {
+pub(crate) fn caller_wallet(ctx: &UserContext) -> Result<String, AccessError> {
     decode_guardian_public_key(&ctx.user_id)
         .map(|(_, wallet)| wallet)
         .map_err(|_| AccessError::Rejected(StatusCode::UNAUTHORIZED, "Invalid wallet identity"))
@@ -317,7 +317,9 @@ async fn lock_and_load_manager(
     .ok_or(not_found("Business not found"))?;
 
     if !caller.role.can(Permission::ManageAccess) {
-        return Err(forbidden("Only authorized administrators can manage access"));
+        return Err(forbidden(
+            "Only authorized administrators can manage access",
+        ));
     }
     Ok(caller)
 }
@@ -386,17 +388,16 @@ async fn record_event(
 }
 
 async fn load_access_state(pool: &PgPool, wallet: &str) -> AccessResult {
-    let memberships =
-        sqlx::query_as::<_, (Uuid, String, Role, CollaboratorStatus, DateTime<Utc>)>(
-            "SELECT b.id, b.name, c.role, c.status, c.created_at
+    let memberships = sqlx::query_as::<_, (Uuid, String, Role, CollaboratorStatus, DateTime<Utc>)>(
+        "SELECT b.id, b.name, c.role, c.status, c.created_at
          FROM business_collaborators c
          JOIN businesses b ON b.id = c.business_id
          WHERE c.wallet_address = $1 AND c.status <> 'revoked'
          ORDER BY b.created_at, b.id",
-        )
-        .bind(wallet)
-        .fetch_all(pool)
-        .await?;
+    )
+    .bind(wallet)
+    .fetch_all(pool)
+    .await?;
 
     let mut businesses = Vec::new();
     let mut invitations = Vec::new();

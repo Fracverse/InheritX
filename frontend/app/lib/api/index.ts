@@ -74,6 +74,17 @@ export type {
   GetPayoutsQuery,
 } from "./inheritance";
 
+import { businessAssetsAPI } from "./businessAssets";
+export { BusinessAssetsAPI, businessAssetsAPI } from "./businessAssets";
+export type {
+  AssetSigner,
+  AssetVerificationStatus,
+  AssociatedPlan,
+  BusinessAsset,
+  BusinessAssetDocument,
+  LedgerType,
+} from "./businessAssets";
+
 // Create instances
 const adminAPI = new AdminAPI();
 const plansAPI = new PlansAPI();
@@ -87,6 +98,7 @@ export const api = {
   lending: createLendingAPI(),
   compliance: complianceAPI,
   inheritance: inheritanceAPI,
+  businessAssets: businessAssetsAPI,
 };
 
 export default api;
