@@ -160,6 +160,32 @@ function AssetOwnerPageInner() {
 
   return (
     <div className="animate-fade-in space-y-6 max-w-5xl">
+      <section aria-labelledby="business-succession-heading" className="rounded-2xl border border-[#33C5E0]/20 bg-gradient-to-br from-[#33C5E0]/10 to-white/[0.02] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#33C5E0]">Business succession</p>
+            <h2 id="business-succession-heading" className="mt-1 text-xl font-semibold text-white">Business Succession dashboard</h2>
+            <p className="mt-1 max-w-xl text-sm text-slate-400">Review your succession plans, designated beneficiaries and pending activity.</p>
+          </div>
+          <Link href="/asset-owner/plans" className="inline-flex items-center gap-2 rounded-xl bg-[#33C5E0] px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-[#55d5eb]">
+            Manage plans <ArrowRight size={15} />
+          </Link>
+        </div>
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[
+            { label: "Total plans", value: plans.length },
+            { label: "Active plans", value: activePlans.length },
+            { label: "Pending plans", value: plans.filter((plan) => ["PENDING", "SUBMITTED"].includes(plan.status?.toUpperCase() ?? "")).length },
+            { label: "Designated successors", value: totalBeneficiaries },
+          ].map((metric) => (
+            <div key={metric.label} className="rounded-xl border border-white/[0.08] bg-black/10 p-3">
+              <p className="text-xs text-slate-400">{metric.label}</p>
+              <p className="mt-1 text-lg font-semibold text-white">{loading ? "—" : metric.value}</p>
+            </div>
+          ))}
+        </div>
+        {!loading && plans.length === 0 && <p className="mt-4 text-sm text-slate-400">No succession plans yet. Create a plan to get started.</p>}
+      </section>
       {/* Page Title */}
       <div>
         <h1 className="text-2xl font-semibold text-white">Overview</h1>
