@@ -78,7 +78,7 @@ fn not_found(message: &'static str) -> AccessError {
     AccessError::Rejected(StatusCode::NOT_FOUND, message)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateBusinessAsset {
     pub name: String,
     pub category: String,
@@ -93,6 +93,57 @@ pub struct CreateBusinessAsset {
     pub contract_address: Option<String>,
     #[serde(default)]
     pub transfer_restrictions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetDocumentUpload {
+    pub document_type: String,
+    pub filename: String,
+    pub content_type: String,
+    pub content_base64: String,
+}
+
+fn decode_asset_document(input: &AssetDocumentUpload) -> Result<Vec<u8>, AccessError> {
+    if !matches!(
+        input.content_type.as_str(),
+        "application/pdf" | "image/jpeg" | "image/png"
+    ) || input.filename.trim().is_empty()
+        || input.filename.len() > 200
+    {
+        return Err(AccessError::Rejected(
+            StatusCode::BAD_REQUEST,
+            "Unsupported document type or filename",
+        ));
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&input.content_base64)
+        .map_err(|_| AccessError::Rejected(StatusCode::BAD_REQUEST, "Invalid document encoding"))?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err(AccessError::Rejected(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Documents must be 10 MB or smaller",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub async fn upload_asset_document(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(asset_id): Path<Uuid>,
+    Json(input): Json<AssetDocumentUpload>,
+) -> Result<Response, AccessError> {
+    let bytes = decode_asset_document(&input)?;
+    let role = caller_role(&state, &ctx, asset_id).await?;
+    require(role, Permission::EditSuccession)?;
+    let row = sqlx::query_as::<_, AssetDocumentRow>("INSERT INTO business_asset_documents (asset_id, document_type, filename, content_type, content) VALUES ($1,$2,$3,$4,$5) RETURNING id, document_type, filename, content_type, octet_length(content)::bigint AS size_bytes, uploaded_at")
+        .bind(asset_id).bind(input.document_type).bind(input.filename).bind(input.content_type).bind(bytes).fetch_one(&state.db_pool).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"status":"ok", "data": row})),
+    )
+        .into_response())
 }
 
 fn validate_asset(input: &CreateBusinessAsset) -> Result<(), AccessError> {
@@ -426,5 +477,19 @@ mod tests {
         let mut invalid = valid_input();
         invalid.ledger_type = "on_chain".into();
         assert!(validate_asset(&invalid).is_err());
+    }
+
+    #[test]
+    fn document_upload_rejects_unsupported_type_and_accepts_pdf_bytes() {
+        let valid = AssetDocumentUpload {
+            document_type: "supporting_evidence".into(),
+            filename: "deed.pdf".into(),
+            content_type: "application/pdf".into(),
+            content_base64: "JVBERi0=".into(),
+        };
+        assert_eq!(decode_asset_document(&valid).unwrap(), b"%PDF");
+        let mut invalid = valid.clone();
+        invalid.content_type = "text/plain".into();
+        assert!(decode_asset_document(&invalid).is_err());
     }
 }

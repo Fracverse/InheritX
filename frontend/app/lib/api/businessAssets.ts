@@ -131,6 +131,20 @@ export class BusinessAssetsAPI {
     return response.data;
   }
 
+  async uploadDocument(assetId: string, file: File, signer: AssetSigner): Promise<BusinessAssetDocument> {
+    if (file.size === 0 || file.size > 10 * 1024 * 1024) throw new Error("Choose a document up to 10 MB.");
+    if (!["application/pdf", "image/jpeg", "image/png"].includes(file.type)) throw new Error("Upload a PDF, JPEG, or PNG document.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ""; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await this.client.post<ApiResponse<BusinessAssetDocument>>(
+      `/api/business-assets/${encodeURIComponent(assetId)}/documents`,
+      { document_type: "supporting_evidence", filename: file.name, content_type: file.type, content_base64: btoa(binary) },
+      await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no document data.");
+    return response.data;
+  }
+
   async downloadDocument(
     assetId: string,
     documentId: string,
