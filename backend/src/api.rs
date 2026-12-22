@@ -1277,9 +1277,15 @@ async fn create_business_succession_plan(
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
     }
-    match sqlx::query_scalar::<_, Uuid>("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
-        .bind(&wallet).bind(business_id).bind(&payload).fetch_one(&state.db_pool).await {
-        Ok(id) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
+    match crate::succession_plans::SuccessionPlanRepository::create(
+        &state.db_pool,
+        &wallet,
+        business_id,
+        payload.clone(),
+    )
+    .await
+    {
+        Ok(plan) => Json(serde_json::json!({"id": plan.id, "status": plan.status})).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
