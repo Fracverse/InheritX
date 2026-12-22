@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import { StrKey } from "@stellar/stellar-sdk";
 import { useWallet } from "@/context/WalletContext";
 
@@ -10,14 +11,20 @@ const empty: Draft = { businessId: "", assets: [], successors: [{ name: "", emai
 const steps = ["Business", "Assets", "Successors", "Allocations", "Conditions", "Review"];
 
 export default function BusinessPlanWizardPage() {
+  const router = useRouter();
   const { address, signMessage } = useWallet();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
   const [businesses, setBusinesses] = useState<Array<{ id: string; name: string }>>([]);
   const [assets, setAssets] = useState<Array<{ id: string; name: string; can_remove?: boolean }>>([]);
   const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const update = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft(current => ({ ...current, [key]: value }));
+
+  useEffect(() => {
+    const businessId = new URLSearchParams(window.location.search).get("businessId");
+    if (businessId) setDraft(current => ({ ...current, businessId }));
+  }, []);
 
   const signedRequest = useCallback(async (path: string, method: string, value?: unknown) => {
     if (!address) throw new Error("Connect the business owner wallet first.");
@@ -61,19 +68,13 @@ export default function BusinessPlanWizardPage() {
 
   async function save() {
     if (!draft.businessId) return;
-    await signedRequest(`/api/businesses/${draft.businessId}/succession-draft`, "PUT", draft);
-  }
-  async function submit() {
-    if (!address || !draft.businessId || !draft.successors.length || allocationTotal !== 100) return;
-    setBusy(true); setMessage("");
+    setSaving(true);
     try {
-      const plan = await signedRequest(`/api/businesses/${draft.businessId}/succession-plans`, "POST", draft);
-      await signedRequest(`/api/businesses/${draft.businessId}/succession-draft`, "DELETE");
-      setMessage(`Plan submitted for review (${plan.id}).`);
-    } catch (error) { setMessage(error instanceof Error ? error.message : "Could not submit the plan."); }
-    finally { setBusy(false); }
+      await signedRequest(`/api/businesses/${draft.businessId}/succession-draft`, "PUT", draft);
+    } finally {
+      setSaving(false);
+    }
   }
-
   return <main className="mx-auto max-w-3xl space-y-6 p-6 text-slate-100">
     <header><p className="text-sm text-primary">Business succession</p><h1 className="text-3xl font-semibold">Create a succession plan</h1><p>Step {step + 1} of 6 · {steps[step]}</p></header>
     <nav aria-label="Progress" className="grid grid-cols-6 gap-2">{steps.map((name, index) => <span key={name} aria-current={step === index ? "step" : undefined} className={`rounded p-2 text-center text-xs ${index === step ? "bg-primary text-slate-950" : "bg-white/10"}`}>{index + 1}. {name}</span>)}</nav>
@@ -84,6 +85,6 @@ export default function BusinessPlanWizardPage() {
     {step === 4 && <section><h2>Succession conditions</h2><label>Trigger<select value={draft.condition} onChange={e => update("condition", e.target.value)}><option value="owner_death">Owner death</option><option value="incapacity">Incapacity</option><option value="manual">Owner initiated</option></select></label><label className="ml-4">Guardians required <input type="number" min="1" max="5" value={draft.guardianCount} onChange={e => update("guardianCount", Number(e.target.value))}/></label></section>}
     {step === 5 && <section><h2>Review</h2><p>Business: {businesses.find(b => b.id === draft.businessId)?.name}</p><p>Assets selected: {draft.assets.length}</p><p>Successors: {draft.successors.map(s => `${s.name} (${s.allocation}%)`).join(", ")}</p><p>Condition: {draft.condition}; guardian approvals: {draft.guardianCount}</p>{allocationTotal !== 100 && <p role="alert">Allocations must total 100%.</p>}</section>}
     {message && <p role="status">{message}</p>}
-    <footer className="flex justify-between"><button disabled={step === 0} onClick={() => setStep(step - 1)}>Back</button><button onClick={() => void save().then(() => setMessage("Draft saved."))}>Save draft</button>{step < 5 ? <button disabled={!canContinue} onClick={() => setStep(step + 1)}>Continue</button> : <button disabled={busy || allocationTotal !== 100} onClick={() => void submit()}>{busy ? "Submitting…" : "Submit plan"}</button>}</footer>
+    <footer className="flex justify-between"><button disabled={step === 0 || saving} onClick={() => setStep(step - 1)}>Back</button><button disabled={saving} onClick={() => void save().then(() => setMessage("Draft saved."))}>Save draft</button>{step < 5 ? <button disabled={!canContinue || saving} onClick={() => setStep(step + 1)}>Continue</button> : <button disabled={saving || allocationTotal !== 100 || !draft.businessId} onClick={() => void save().then(() => router.push(`/asset-owner/business-plans/${encodeURIComponent(draft.businessId)}/review`))}>{saving ? "Saving…" : "Review and confirm"}</button>}</footer>
   </main>;
 }

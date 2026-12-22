@@ -569,25 +569,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(delete_business_succession_draft),
         )
         .route(
-            "/api/businesses/{business_id}/succession/overview",
-            get(crate::business_succession::get_business_succession_overview),
-        )
-        .route(
             "/api/businesses/{business_id}/succession-plans",
-            get(crate::business_succession::list_business_succession_plans)
-                .post(create_business_succession_plan),
+            post(create_business_succession_plan),
         )
         .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}",
-            get(crate::business_succession::get_business_succession_plan),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/transition",
-            post(crate::business_succession::transition_business_succession_plan),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/approvals",
-            post(crate::business_succession::record_business_succession_approval),
+            "/api/business-succession-plans/{plan_id}",
+            get(get_business_succession_plan),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
@@ -1337,6 +1324,40 @@ async fn create_business_succession_plan(
     match sqlx::query_scalar::<_, Uuid>("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
         .bind(&wallet).bind(business_id).bind(&payload).fetch_one(&state.db_pool).await {
         Ok(id) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct BusinessSuccessionPlanDetails {
+    id: Uuid,
+    business_id: Uuid,
+    configuration: serde_json::Value,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+async fn get_business_succession_plan(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(plan_id): Path<Uuid>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    match sqlx::query_as::<_, BusinessSuccessionPlanDetails>(
+        "SELECT id, business_id, configuration, status, created_at, updated_at
+           FROM business_succession_plans WHERE id = $1 AND owner_wallet = $2",
+    )
+    .bind(plan_id)
+    .bind(wallet)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(plan)) => Json(plan).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
