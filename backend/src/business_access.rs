@@ -27,10 +27,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_NAME_CHARS: usize = 120;
+const MAX_DESCRIPTION_CHARS: usize = 2000;
+const MAX_ADDRESS_CHARS: usize = 500;
+const MAX_REGISTRATION_NUMBER_CHARS: usize = 100;
+const MAX_URL_CHARS: usize = 2048;
+const MAX_REGISTRATION_DOCUMENTS: usize = 10;
 /// Most recent access changes returned per business.
 const HISTORY_LIMIT: i64 = 100;
 
@@ -196,10 +202,12 @@ struct BusinessView {
     address: String,
     website: String,
     logo_url: String,
+    logo_document_id: Option<Uuid>,
     registration_documents: Vec<String>,
     plan_ids: Vec<Uuid>,
     status: String,
     created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
     your_role: Role,
     can_manage_access: bool,
     /// Roles the caller may grant.
@@ -208,6 +216,27 @@ struct BusinessView {
     collaborators: Vec<CollaboratorView>,
     /// Empty unless the caller can manage access.
     history: Vec<AccessEvent>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MembershipRow {
+    id: Uuid,
+    name: String,
+    description: String,
+    industry: String,
+    registration_number: String,
+    country: String,
+    address: String,
+    website: String,
+    logo_url: String,
+    logo_document_id: Option<Uuid>,
+    registration_documents: Vec<String>,
+    plan_ids: Vec<Uuid>,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    role: Role,
+    membership: CollaboratorStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -229,6 +258,9 @@ pub struct AccessState {
 #[derive(Debug, Deserialize)]
 pub struct CreateBusinessRequest {
     pub name: String,
+    /// Falls back to the wallet address in a draft. On update, only the owner
+    /// can change it and a blank value keeps the stored name.
+    #[serde(default)]
     pub owner_name: String,
     #[serde(default)]
     pub description: String,
@@ -244,6 +276,8 @@ pub struct CreateBusinessRequest {
     pub website: String,
     #[serde(default)]
     pub logo_url: String,
+    #[serde(default)]
+    pub logo_document_id: Option<Uuid>,
     #[serde(default)]
     pub registration_documents: Vec<String>,
     #[serde(default)]
@@ -269,6 +303,8 @@ pub struct ChangeRoleRequest {
 #[derive(Debug)]
 pub enum AccessError {
     Rejected(StatusCode, &'static str),
+    /// Problems with individual fields, keyed by request field name.
+    Invalid(BTreeMap<&'static str, String>),
     Database(sqlx::Error),
 }
 
@@ -282,6 +318,16 @@ impl IntoResponse for AccessError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             AccessError::Rejected(status, message) => (status, message),
+            AccessError::Invalid(errors) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "Some business details were not accepted",
+                        "errors": errors,
+                    })),
+                )
+                    .into_response()
+            }
             AccessError::Database(e) => {
                 tracing::error!(error = %e, "Business access query failed");
                 (
@@ -323,6 +369,189 @@ fn clean_name(raw: &str) -> Result<String, AccessError> {
         ));
     }
     Ok(name.to_string())
+}
+
+/// Checks the profile fields. A draft may leave anything but the name blank;
+/// a submitted profile must be complete. Limits match the frontend's
+/// `validation/businessSuccession.ts`.
+fn validate_profile(payload: &CreateBusinessRequest, status: &str) -> Result<(), AccessError> {
+    if !matches!(status, "draft" | "pending") {
+        return Err(AccessError::Rejected(
+            StatusCode::BAD_REQUEST,
+            "Business profile status is invalid",
+        ));
+    }
+
+    let mut errors = BTreeMap::new();
+    let submitted = status == "pending";
+    for (field, label, value, max, required) in [
+        ("name", "Business name", &payload.name, MAX_NAME_CHARS, true),
+        (
+            "description",
+            "Description",
+            &payload.description,
+            MAX_DESCRIPTION_CHARS,
+            false,
+        ),
+        (
+            "industry",
+            "Industry",
+            &payload.industry,
+            MAX_NAME_CHARS,
+            submitted,
+        ),
+        (
+            "registration_number",
+            "Registration number",
+            &payload.registration_number,
+            MAX_REGISTRATION_NUMBER_CHARS,
+            submitted,
+        ),
+        (
+            "country",
+            "Country of registration",
+            &payload.country,
+            MAX_NAME_CHARS,
+            submitted,
+        ),
+        (
+            "address",
+            "Business address",
+            &payload.address,
+            MAX_ADDRESS_CHARS,
+            submitted,
+        ),
+        ("website", "Website", &payload.website, MAX_URL_CHARS, false),
+        ("logo_url", "Logo", &payload.logo_url, MAX_URL_CHARS, false),
+    ] {
+        let value = value.trim();
+        if value.is_empty() {
+            if required {
+                errors.insert(field, format!("{label} is required."));
+            }
+        } else if value.chars().count() > max {
+            errors.insert(field, format!("{label} must be {max} characters or fewer."));
+        } else if matches!(field, "website" | "logo_url")
+            && !(value.starts_with("https://") || value.starts_with("http://"))
+        {
+            errors.insert(
+                field,
+                format!("{label} must be a full web address, such as https://example.com."),
+            );
+        }
+    }
+    if payload.registration_documents.len() > MAX_REGISTRATION_DOCUMENTS {
+        errors.insert(
+            "registration_documents",
+            format!("Attach no more than {MAX_REGISTRATION_DOCUMENTS} registration documents."),
+        );
+    } else if payload
+        .registration_documents
+        .iter()
+        .any(|document| Uuid::parse_str(document).is_err())
+    {
+        errors.insert(
+            "registration_documents",
+            "Registration documents are invalid.".to_string(),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(AccessError::Invalid(errors))
+    }
+}
+
+/// The caller may attach files and plans of their own, and keep whatever the
+/// business already has: an editor saving the profile must not have to own the
+/// documents the owner uploaded.
+async fn authorize_references(
+    conn: &mut PgConnection,
+    payload: &CreateBusinessRequest,
+    business_id: Option<Uuid>,
+    wallet: &str,
+) -> Result<(), AccessError> {
+    let documents_allowed = sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM unnest($1::text[]) AS requested(id)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM kyc_documents d
+                 WHERE d.id = requested.id::uuid AND d.owner_address = $2
+                   AND d.document_type = 'business_registration')
+               AND NOT EXISTS (
+                 SELECT 1 FROM businesses b
+                 WHERE b.id = $3 AND b.registration_documents ? requested.id))",
+    )
+    .bind(&payload.registration_documents)
+    .bind(wallet)
+    .bind(business_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !documents_allowed {
+        return Err(forbidden(
+            "You can attach only registration documents uploaded by this wallet",
+        ));
+    }
+
+    if let Some(logo) = payload.logo_document_id {
+        let logo_allowed = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM kyc_documents
+                           WHERE id = $1 AND owner_address = $2 AND document_type = 'business_logo')
+                 OR EXISTS(SELECT 1 FROM businesses WHERE id = $3 AND logo_document_id = $1)",
+        )
+        .bind(logo)
+        .bind(wallet)
+        .bind(business_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !logo_allowed {
+            return Err(forbidden("You can use only a logo uploaded by this wallet"));
+        }
+    }
+
+    let plans_allowed = sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM unnest($1::uuid[]) AS requested(id)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM plans p WHERE p.id = requested.id AND p.owner_address = $2)
+               AND NOT EXISTS (
+                 SELECT 1 FROM business_plan_links l
+                 WHERE l.business_id = $3 AND l.plan_id = requested.id))",
+    )
+    .bind(&payload.plan_ids)
+    .bind(wallet)
+    .bind(business_id)
+    .fetch_one(conn)
+    .await?;
+    if !plans_allowed {
+        return Err(forbidden("You can link only plans owned by this wallet"));
+    }
+    Ok(())
+}
+
+/// Makes the business's linked plans exactly `plan_ids`. Existing links are
+/// left alone so `linked_at` keeps recording when each plan was linked.
+async fn sync_plan_links(
+    conn: &mut PgConnection,
+    business_id: Uuid,
+    plan_ids: &[Uuid],
+) -> Result<(), AccessError> {
+    sqlx::query("DELETE FROM business_plan_links WHERE business_id = $1 AND plan_id <> ALL($2)")
+        .bind(business_id)
+        .bind(plan_ids)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO business_plan_links (business_id, plan_id)
+         SELECT DISTINCT $1::uuid, id FROM unnest($2::uuid[]) AS requested(id)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(business_id)
+    .bind(plan_ids)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Serialises access changes per business, then loads the caller's *current*
@@ -419,31 +648,12 @@ async fn record_event(
 }
 
 async fn load_access_state(pool: &PgPool, wallet: &str) -> AccessResult {
-    let memberships = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Vec<String>,
-            Vec<Uuid>,
-            String,
-            DateTime<Utc>,
-            Role,
-            CollaboratorStatus,
-        ),
-    >(
+    let memberships = sqlx::query_as::<_, MembershipRow>(
         "SELECT b.id, b.name, b.description, b.industry, b.registration_number,
-                    b.country, b.address, b.website, b.logo_url,
-                    ARRAY(SELECT jsonb_array_elements_text(b.registration_documents)),
-                    ARRAY(SELECT plan_id FROM business_plan_links WHERE business_id = b.id ORDER BY plan_id),
-                    b.status, b.created_at, c.role, c.status
+                b.country, b.address, b.website, b.logo_url, b.logo_document_id,
+                ARRAY(SELECT jsonb_array_elements_text(b.registration_documents)) AS registration_documents,
+                ARRAY(SELECT plan_id FROM business_plan_links WHERE business_id = b.id ORDER BY plan_id) AS plan_ids,
+                b.status, b.created_at, b.updated_at, c.role, c.status AS membership
          FROM business_collaborators c
          JOIN businesses b ON b.id = c.business_id
          WHERE c.wallet_address = $1 AND c.status <> 'revoked'
@@ -456,61 +666,46 @@ async fn load_access_state(pool: &PgPool, wallet: &str) -> AccessResult {
     let mut businesses = Vec::new();
     let mut invitations = Vec::new();
 
-    for (
-        id,
-        name,
-        description,
-        industry,
-        registration_number,
-        country,
-        address,
-        website,
-        logo_url,
-        registration_documents,
-        plan_ids,
-        business_status,
-        created_at,
-        role,
-        status,
-    ) in memberships
-    {
-        if status == CollaboratorStatus::Pending {
+    for row in memberships {
+        if row.membership == CollaboratorStatus::Pending {
             invitations.push(InvitationView {
-                business_id: id,
-                business_name: name,
-                role,
-                invited_at: created_at,
+                business_id: row.id,
+                business_name: row.name,
+                role: row.role,
+                invited_at: row.created_at,
             });
             continue;
         }
 
-        let can_manage_access = role.can(Permission::ManageAccess);
+        let can_manage_access = row.role.can(Permission::ManageAccess);
         let (collaborators, history) = if can_manage_access {
             (
-                load_collaborators(pool, id, role).await?,
-                load_history(pool, id).await?,
+                load_collaborators(pool, row.id, row.role).await?,
+                load_history(pool, row.id).await?,
             )
         } else {
             (Vec::new(), Vec::new())
         };
 
         businesses.push(BusinessView {
-            id,
-            name,
-            description,
-            industry,
-            registration_number,
-            country,
-            address,
-            website,
-            logo_url,
-            registration_documents,
-            plan_ids,
-            status: business_status,
-            created_at,
-            your_role: role,
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            industry: row.industry,
+            registration_number: row.registration_number,
+            country: row.country,
+            address: row.address,
+            website: row.website,
+            logo_url: row.logo_url,
+            logo_document_id: row.logo_document_id,
+            registration_documents: row.registration_documents,
+            plan_ids: row.plan_ids,
+            status: row.status,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            your_role: row.role,
             can_manage_access,
-            manageable_roles: role.manageable_roles(),
+            manageable_roles: row.role.manageable_roles(),
             collaborators,
             history,
         });
@@ -596,61 +791,19 @@ pub async fn create_business(
     Json(payload): Json<CreateBusinessRequest>,
 ) -> AccessResult {
     let wallet = caller_wallet(&ctx)?;
-    let name = clean_name(&payload.name)?;
-    let owner_name = clean_name(&payload.owner_name)?;
     let status = payload.status.as_deref().unwrap_or("draft");
-    if !matches!(status, "draft" | "pending") {
-        return Err(AccessError::Rejected(
-            StatusCode::BAD_REQUEST,
-            "Business profile status is invalid",
-        ));
-    }
-    if payload.registration_documents.len() > 10
-        || payload
-            .registration_documents
-            .iter()
-            .any(|document| Uuid::parse_str(document).is_err())
-        || [&payload.website, &payload.logo_url].iter().any(|url| {
-            !url.trim().is_empty() && !(url.starts_with("https://") || url.starts_with("http://"))
-        })
-    {
-        return Err(AccessError::Rejected(
-            StatusCode::BAD_REQUEST,
-            "Business website, logo and document references are invalid",
-        ));
-    }
-    if payload.registration_documents.len() > 10
-        || payload
-            .registration_documents
-            .iter()
-            .any(|document| Uuid::parse_str(document).is_err())
-        || [&payload.website, &payload.logo_url].iter().any(|url| {
-            !url.trim().is_empty() && !(url.starts_with("https://") || url.starts_with("http://"))
-        })
-    {
-        return Err(AccessError::Rejected(
-            StatusCode::BAD_REQUEST,
-            "Business website, logo and document references must use HTTP or HTTPS URLs",
-        ));
-    }
+    validate_profile(&payload, status)?;
+    let name = clean_name(&payload.name)?;
+    let owner_name = if status == "draft" && payload.owner_name.trim().is_empty() {
+        wallet.clone()
+    } else {
+        clean_name(&payload.owner_name)?
+    };
 
     let mut tx = state.db_pool.begin().await?;
-    for document_id in &payload.registration_documents {
-        let owned = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM kyc_documents WHERE id = $1 AND owner_address = $2 AND document_type = 'business_registration')",
-        )
-        .bind(Uuid::parse_str(document_id).expect("validated document id"))
-        .bind(&wallet)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !owned {
-            return Err(forbidden(
-                "You can attach only registration documents uploaded by this wallet",
-            ));
-        }
-    }
+    authorize_references(&mut tx, &payload, None, &wallet).await?;
     let (business_id,): (Uuid,) =
-        sqlx::query_as("INSERT INTO businesses (name, description, industry, registration_number, country, address, website, logo_url, registration_documents, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id")
+        sqlx::query_as("INSERT INTO businesses (name, description, industry, registration_number, country, address, website, logo_url, registration_documents, status, logo_document_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id")
             .bind(&name)
             .bind(payload.description.trim())
             .bind(payload.industry.trim())
@@ -661,6 +814,7 @@ pub async fn create_business(
             .bind(payload.logo_url.trim())
             .bind(sqlx::types::Json(&payload.registration_documents))
             .bind(status)
+            .bind(payload.logo_document_id)
             .fetch_one(&mut *tx)
             .await?;
     sqlx::query(
@@ -672,23 +826,7 @@ pub async fn create_business(
     .bind(&wallet)
     .execute(&mut *tx)
     .await?;
-    for plan_id in &payload.plan_ids {
-        let owns_plan = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM plans WHERE id = $1 AND owner_address = $2)",
-        )
-        .bind(plan_id)
-        .bind(&wallet)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !owns_plan {
-            return Err(forbidden("You can link only plans owned by this wallet"));
-        }
-        sqlx::query("INSERT INTO business_plan_links (business_id, plan_id) VALUES ($1, $2)")
-            .bind(business_id)
-            .bind(plan_id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    sync_plan_links(&mut tx, business_id, &payload.plan_ids).await?;
     record_event(
         &mut tx,
         business_id,
@@ -711,28 +849,13 @@ pub async fn update_business(
     Json(payload): Json<CreateBusinessRequest>,
 ) -> AccessResult {
     let wallet = caller_wallet(&ctx)?;
-    let name = clean_name(&payload.name)?;
     let status = payload.status.as_deref().unwrap_or("draft");
-    if !matches!(status, "draft" | "pending") {
-        return Err(AccessError::Rejected(
-            StatusCode::BAD_REQUEST,
-            "Business profile status is invalid",
-        ));
-    }
-    if payload.registration_documents.len() > 10
-        || payload
-            .registration_documents
-            .iter()
-            .any(|document| Uuid::parse_str(document).is_err())
-        || [&payload.website, &payload.logo_url].iter().any(|url| {
-            !url.trim().is_empty() && !(url.starts_with("https://") || url.starts_with("http://"))
-        })
-    {
-        return Err(AccessError::Rejected(
-            StatusCode::BAD_REQUEST,
-            "Registration documents are invalid",
-        ));
-    }
+    validate_profile(&payload, status)?;
+    let name = clean_name(&payload.name)?;
+    let owner_name = match payload.owner_name.trim() {
+        "" => None,
+        name => Some(clean_name(name)?),
+    };
     let mut tx = state.db_pool.begin().await?;
     lock_business(&mut tx, business_id).await?;
     let role = sqlx::query_as::<_, (Role,)>(
@@ -742,50 +865,37 @@ pub async fn update_business(
     if !role.can(Permission::EditSuccession) {
         return Err(forbidden("You cannot edit this business profile"));
     }
-    for document_id in &payload.registration_documents {
-        let owned = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM kyc_documents WHERE id = $1 AND owner_address = $2 AND document_type = 'business_registration')",
-        )
-        .bind(Uuid::parse_str(document_id).expect("validated document id"))
-        .bind(&wallet)
+    let current_status: String = sqlx::query_scalar("SELECT status FROM businesses WHERE id = $1")
+        .bind(business_id)
         .fetch_one(&mut *tx)
         .await?;
-        if !owned {
-            return Err(forbidden(
-                "You can attach only registration documents uploaded by this wallet",
-            ));
-        }
+    if current_status == "verified" && status == "draft" {
+        return Err(AccessError::Rejected(
+            StatusCode::CONFLICT,
+            "A verified profile cannot become a draft. Submit the changes for verification instead",
+        ));
     }
-    for plan_id in &payload.plan_ids {
-        let owns_plan = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM plans WHERE id = $1 AND owner_address = $2)",
-        )
-        .bind(plan_id)
-        .bind(&wallet)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !owns_plan {
-            return Err(forbidden("You can link only plans owned by this wallet"));
-        }
-    }
+    authorize_references(&mut tx, &payload, Some(business_id), &wallet).await?;
     sqlx::query(
         "UPDATE businesses SET name = $2, description = $3, industry = $4, registration_number = $5,
-         country = $6, address = $7, website = $8, logo_url = $9, registration_documents = $10, status = $11
+         country = $6, address = $7, website = $8, logo_url = $9, registration_documents = $10, status = $11,
+         logo_document_id = $12, updated_at = NOW()
          WHERE id = $1",
     ).bind(business_id).bind(name).bind(payload.description.trim()).bind(payload.industry.trim())
       .bind(payload.registration_number.trim()).bind(payload.country.trim()).bind(payload.address.trim())
       .bind(payload.website.trim()).bind(payload.logo_url.trim()).bind(sqlx::types::Json(&payload.registration_documents))
-      .bind(status).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM business_plan_links WHERE business_id = $1")
+      .bind(status).bind(payload.logo_document_id).execute(&mut *tx).await?;
+    sync_plan_links(&mut tx, business_id, &payload.plan_ids).await?;
+    if let (Role::Owner, Some(owner_name)) = (role, owner_name) {
+        sqlx::query(
+            "UPDATE business_collaborators SET name = $3
+             WHERE business_id = $1 AND wallet_address = $2 AND status = 'active'",
+        )
         .bind(business_id)
+        .bind(&wallet)
+        .bind(owner_name)
         .execute(&mut *tx)
         .await?;
-    for plan_id in &payload.plan_ids {
-        sqlx::query("INSERT INTO business_plan_links (business_id, plan_id) VALUES ($1, $2)")
-            .bind(business_id)
-            .bind(plan_id)
-            .execute(&mut *tx)
-            .await?;
     }
     tx.commit().await?;
     load_access_state(&state.db_pool, &wallet).await

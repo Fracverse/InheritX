@@ -43,7 +43,7 @@ use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
 use crate::{
-    admin_ops, ai_optimization, business_access, kyc_documents, plan_documents, plan_ops,
+    admin_ops, ai_optimization, business_access, business_overview, kyc_documents, plan_documents, plan_ops,
     will_documents,
 };
 
@@ -857,7 +857,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/businesses", post(business_access::create_business))
         .route(
             "/api/businesses/{id}",
-            put(business_access::update_business),
+            get(business_overview::get_business).put(business_access::update_business),
+        )
+        .route(
+            "/api/business-succession/dashboard",
+            get(business_overview::get_dashboard),
         )
         .route(
             "/api/businesses/{id}/collaborators",
