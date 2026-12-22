@@ -569,8 +569,25 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(delete_business_succession_draft),
         )
         .route(
+            "/api/businesses/{business_id}/succession/overview",
+            get(crate::business_succession::get_business_succession_overview),
+        )
+        .route(
             "/api/businesses/{business_id}/succession-plans",
-            post(create_business_succession_plan),
+            get(crate::business_succession::list_business_succession_plans)
+                .post(create_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}",
+            get(crate::business_succession::get_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/transition",
+            post(crate::business_succession::transition_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/approvals",
+            post(crate::business_succession::record_business_succession_approval),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
@@ -603,6 +620,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/kyc/{user_id}", get(admin_ops::get_kyc_status))
         .route("/api/admin/kyc/approve", post(admin_ops::approve_kyc))
         .route("/api/admin/kyc/reject", post(admin_ops::reject_kyc))
+        // Business ownership verification review workflow (BE-BS-04)
+        .route(
+            "/api/admin/business-verifications",
+            get(crate::business_succession::list_business_verifications_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}",
+            get(crate::business_succession::get_business_verification_by_id),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}/review",
+            post(crate::business_succession::review_business_verification),
+        )
         .route(
             "/api/admin/insurance-fund",
             get(admin_ops::get_insurance_fund_dashboard),
@@ -854,10 +884,29 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // enforce the caller's role within the business.
     let business_access_routes = Router::new()
         .route("/api/business-access", get(business_access::get_access))
-        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses",
+            get(crate::business_succession::list_business_profiles)
+                .post(business_access::create_business),
+        )
         .route(
             "/api/businesses/{id}",
-            put(business_access::update_business),
+            get(crate::business_succession::get_business_profile)
+                .put(business_access::update_business)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/business-profiles",
+            get(crate::business_succession::list_business_profiles)
+                .post(crate::business_succession::create_business_profile),
+        )
+        .route(
+            "/api/business-profiles/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(crate::business_succession::update_business_profile)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
         )
         .route(
             "/api/businesses/{id}/collaborators",
@@ -874,6 +923,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/businesses/{id}/collaborators/{collaborator_id}",
             delete(business_access::revoke_collaborator),
+        )
+        .route(
+            "/api/businesses/{id}/verification",
+            get(crate::business_succession::get_business_verification_status),
+        )
+        .route(
+            "/api/businesses/{id}/verification/submit",
+            post(crate::business_succession::submit_business_verification),
         )
         .route_layer(from_fn(signature_auth_middleware));
 

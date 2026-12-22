@@ -650,11 +650,13 @@ pub async fn create_business(
         }
     }
     let (business_id,): (Uuid,) =
-        sqlx::query_as("INSERT INTO businesses (name, description, industry, registration_number, country, address, website, logo_url, registration_documents, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id")
+        sqlx::query_as("INSERT INTO businesses (owner_account, name, description, industry, registration_number, jurisdiction, country, address, website, logo_url, registration_documents, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id")
+            .bind(&wallet)
             .bind(&name)
             .bind(payload.description.trim())
             .bind(payload.industry.trim())
             .bind(payload.registration_number.trim())
+            .bind(payload.country.trim())
             .bind(payload.country.trim())
             .bind(payload.address.trim())
             .bind(payload.website.trim())
