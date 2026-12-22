@@ -14,7 +14,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -76,6 +76,98 @@ pub struct BusinessAssetDetails {
 
 fn not_found(message: &'static str) -> AccessError {
     AccessError::Rejected(StatusCode::NOT_FOUND, message)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateBusinessAsset {
+    pub name: String,
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    pub declared_legal_owner: Option<String>,
+    pub ownership_share_bps: Option<i32>,
+    pub estimated_value: Option<String>,
+    pub currency: Option<String>,
+    pub ledger_type: String,
+    pub network: Option<String>,
+    pub contract_address: Option<String>,
+    #[serde(default)]
+    pub transfer_restrictions: Vec<String>,
+}
+
+fn validate_asset(input: &CreateBusinessAsset) -> Result<(), AccessError> {
+    if input.name.trim().is_empty()
+        || input.name.chars().count() > 160
+        || input.category.trim().is_empty()
+        || input.category.chars().count() > 80
+        || input.description.chars().count() > 4000
+        || input
+            .ownership_share_bps
+            .is_some_and(|v| !(0..=10_000).contains(&v))
+        || input.estimated_value.as_deref().is_some_and(|v| {
+            v.parse::<rust_decimal::Decimal>()
+                .map_or(true, |n| n < rust_decimal::Decimal::ZERO)
+        })
+        || (input.estimated_value.is_some() != input.currency.is_some())
+        || !matches!(input.ledger_type.as_str(), "off_chain" | "on_chain")
+        || (input.ledger_type == "on_chain"
+            && (input
+                .network
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+                || input
+                    .contract_address
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()))
+        || (input.ledger_type == "off_chain"
+            && (input.network.is_some() || input.contract_address.is_some()))
+    {
+        return Err(AccessError::Rejected(
+            StatusCode::BAD_REQUEST,
+            "Invalid business asset details",
+        ));
+    }
+    Ok(())
+}
+
+/// GET /api/businesses/{business_id}/assets — list live assets for a business.
+pub async fn list_business_assets(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+) -> Result<Response, AccessError> {
+    let wallet = caller_wallet(&ctx)?;
+    let role: Option<Role> = sqlx::query_scalar("SELECT role FROM business_collaborators WHERE business_id=$1 AND wallet_address=$2 AND status='active'")
+        .bind(business_id).bind(wallet).fetch_optional(&state.db_pool).await?;
+    require(role, Permission::ViewSuccession)?;
+    let rows = sqlx::query_as::<_, BusinessAssetRow>("SELECT a.id, a.business_id, b.name AS business_name, a.registered_by, a.name, a.category, a.description, a.declared_legal_owner, a.ownership_share_bps, a.estimated_value::text AS estimated_value, a.currency, a.valued_at, a.ledger_type, a.network, a.contract_address, a.verification_status, a.verified_at, a.transfer_restrictions, a.created_at, a.updated_at FROM business_assets a JOIN businesses b ON b.id=a.business_id WHERE a.business_id=$1 AND a.removed_at IS NULL ORDER BY a.created_at DESC, a.id")
+        .bind(business_id).fetch_all(&state.db_pool).await?;
+    Ok(Json(json!({"status":"ok", "data": rows})).into_response())
+}
+
+/// POST /api/businesses/{business_id}/assets — register an asset.
+pub async fn create_business_asset(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(input): Json<CreateBusinessAsset>,
+) -> Result<Response, AccessError> {
+    validate_asset(&input)?;
+    let wallet = caller_wallet(&ctx)?;
+    let role: Option<Role> = sqlx::query_scalar("SELECT role FROM business_collaborators WHERE business_id=$1 AND wallet_address=$2 AND status='active'")
+        .bind(business_id).bind(&wallet).fetch_optional(&state.db_pool).await?;
+    require(role, Permission::EditSuccession)?;
+    let row = sqlx::query_as::<_, BusinessAssetRow>("INSERT INTO business_assets (business_id, registered_by, name, category, description, declared_legal_owner, ownership_share_bps, estimated_value, currency, ledger_type, network, contract_address, transfer_restrictions) SELECT b.id, $2, $3, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, $13 FROM businesses b WHERE b.id=$1 RETURNING id, business_id, (SELECT name FROM businesses WHERE id=$1) AS business_name, registered_by, name, category, description, declared_legal_owner, ownership_share_bps, estimated_value::text AS estimated_value, currency, valued_at, ledger_type, network, contract_address, verification_status, verified_at, transfer_restrictions, created_at, updated_at")
+        .bind(business_id).bind(wallet).bind(input.name.trim()).bind(input.category.trim()).bind(input.description.trim()).bind(input.declared_legal_owner).bind(input.ownership_share_bps).bind(input.estimated_value).bind(input.currency).bind(input.ledger_type).bind(input.network).bind(input.contract_address).bind(input.transfer_restrictions).fetch_optional(&state.db_pool).await?.ok_or(not_found("Business not found"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"status":"ok", "data": row})),
+    )
+        .into_response())
 }
 
 /// Rejects callers whose role lacks `permission`. `role` is `None` when the

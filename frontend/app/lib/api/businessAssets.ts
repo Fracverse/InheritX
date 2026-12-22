@@ -91,6 +91,22 @@ export class BusinessAssetsAPI {
     return { headers: await walletHeaders(signer), retry: false as const };
   }
 
+  async listBusinessAssets(businessId: string, signer: AssetSigner): Promise<BusinessAsset[]> {
+    const response = await this.client.get<ApiResponse<BusinessAsset[]>>(
+      `/api/businesses/${encodeURIComponent(businessId)}/assets`, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset list.");
+    return response.data;
+  }
+
+  async createBusinessAsset(businessId: string, input: Omit<BusinessAsset, "id" | "business_id" | "business_name" | "registered_by" | "verification_status" | "verified_at" | "valued_at" | "created_at" | "updated_at" | "documents" | "plans" | "can_remove">, signer: AssetSigner): Promise<BusinessAsset> {
+    const response = await this.client.post<ApiResponse<BusinessAsset>>(
+      `/api/businesses/${encodeURIComponent(businessId)}/assets`, input, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset data.");
+    return response.data;
+  }
+
   async getAsset(assetId: string, signer: AssetSigner): Promise<BusinessAsset> {
     const response = await this.client.get<ApiResponse<BusinessAsset>>(
       `/api/business-assets/${encodeURIComponent(assetId)}`,

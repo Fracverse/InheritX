@@ -839,6 +839,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // caller's role within the business that holds the asset.
     let business_asset_routes = Router::new()
         .route(
+            "/api/businesses/{business_id}/assets",
+            get(business_assets::list_business_assets).post(business_assets::create_business_asset),
+        )
+        .route(
             "/api/business-assets/{id}",
             get(business_assets::get_asset).delete(business_assets::remove_asset),
         )
