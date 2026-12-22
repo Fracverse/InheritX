@@ -844,7 +844,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/business-assets/{id}",
-            get(business_assets::get_asset).delete(business_assets::remove_asset),
+            get(business_assets::get_asset).put(business_assets::update_business_asset).delete(business_assets::remove_asset),
         )
         .route(
             "/api/business-assets/{id}/documents/{document_id}/download",
