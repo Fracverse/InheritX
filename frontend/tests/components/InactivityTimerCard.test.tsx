@@ -33,6 +33,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: null,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: null,
       address: null,
       isConnected: false,
@@ -73,6 +74,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: null,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: null,
       address: null,
       isConnected: false,
@@ -112,6 +114,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: null,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: null,
       address: null,
       isConnected: false,
@@ -149,6 +152,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: null,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: null,
       address: null,
       isConnected: false,
@@ -209,6 +213,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: mockKit as any,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: "freighter",
       address: "G123",
       isConnected: true,
@@ -288,6 +293,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: mockKit as any,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: "freighter",
       address: "G123",
       isConnected: true,
@@ -352,6 +358,7 @@ describe("InactivityTimerCard", () => {
     vi.mocked(WalletContext.useWallet).mockReturnValue({
       kit: mockKit as any,
       signTransaction: vi.fn(),
+      signMessage: vi.fn(),
       selectedWalletId: "freighter",
       address: "G123",
       isConnected: true,
