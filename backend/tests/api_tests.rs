@@ -65,6 +65,7 @@ fn setup_app_with_cache(plan_cache: PlanCache) -> axum::Router {
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
     create_router(state)
 }
@@ -604,6 +605,7 @@ async fn test_health_endpoint_without_db_yields_service_unavailable() {
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
     let app = create_router(state);
 
@@ -662,6 +664,7 @@ async fn test_get_current_rate_cached() {
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
 
     state.apy_cache.insert("USDC".to_string(), 300);

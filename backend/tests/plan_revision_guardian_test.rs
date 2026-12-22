@@ -54,6 +54,7 @@ fn app(db: PgPool) -> axum::Router {
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
 
     create_router(state)

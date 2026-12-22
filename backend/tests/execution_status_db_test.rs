@@ -33,6 +33,7 @@ fn app(db: PgPool) -> axum::Router {
         )),
         db_pool: db,
         read_pool: None,
+        lending: None,
         kyc_tx: tokio::sync::broadcast::channel(16).0,
         status_tx: tokio::sync::broadcast::channel(16).0,
         announcement_tx: tokio::sync::broadcast::channel(16).0,
