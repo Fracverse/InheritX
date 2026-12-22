@@ -90,6 +90,8 @@ pub struct AppState {
     /// (Issue #1136).
     pub announcement_tx: tokio::sync::broadcast::Sender<crate::ws::AnnouncementEvent>,
     pub stellar_submit: StellarSubmitClient,
+    /// Client bound to the deployed lending contract, when configured (issue #1270).
+    pub lending: Option<Arc<crate::lending::LendingClient>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -697,6 +699,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route_layer(from_fn(jwt_or_signature_auth_middleware));
 
+    // Lending writes require a wallet (JWT subject or X-Signature) that owns
+    // the depositor supplied in the signed contract invocation (issue #1270).
+    let lending_write_routes = Router::new()
+        .route("/api/lending/deposit", post(crate::lending::deposit))
+        .route("/api/lending/withdraw", post(crate::lending::withdraw))
+        .route_layer(from_fn(jwt_any_or_signature_auth_middleware));
+
     // Emergency access routes: require signature authentication (owner/guardian).
     let emergency_routes = Router::new()
         .route("/api/emergency/activate", post(activate_emergency))
@@ -733,6 +742,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/anchor/payout-status", get(get_anchor_payouts))
         .route("/api/anchor/fees", get(get_anchor_fees))
         .route("/api/lending/current-rate", get(get_current_lending_rate))
+        .route("/api/lending/pool-state", get(crate::lending::get_pool_state))
+        .route("/api/lending/shares/{address}", get(crate::lending::get_user_shares))
         .route("/api/kyc/webhook", post(kyc_webhook_handler))
         .route("/api/kyc/status", get(get_kyc_status))
         .route("/api/kyc/submit", post(submit_kyc))
@@ -815,6 +826,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .merge(admin_routes)
         .merge(ai_routes)
         .merge(loan_lifecycle_routes)
+        .merge(lending_write_routes)
         .merge(emergency_routes)
         .merge(plan_ops_routes)
         .merge(will_private_routes)

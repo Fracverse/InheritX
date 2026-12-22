@@ -14,6 +14,7 @@ pub mod inactivity_watchdog;
 pub mod kyc_documents;
 pub mod kyc_expiry;
 pub mod kyc_webhook;
+pub mod lending;
 pub mod loan_lifecycle;
 #[cfg(feature = "metrics")]
 pub mod metrics;

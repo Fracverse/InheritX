@@ -38,6 +38,7 @@ async fn app() -> Option<axum::Router> {
         )),
         db_pool: pool,
         read_pool: None,
+        lending: None,
         kyc_webhook_secret: None,
         kyc_max_resubmit_attempts: 3,
         apy_config: inheritx_backend::yield_calculator::ApyConfig::default(),
