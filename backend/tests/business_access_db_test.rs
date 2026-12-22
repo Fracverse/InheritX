@@ -107,6 +107,56 @@ async fn create_business(app: &axum::Router, owner: &SigningKey) -> String {
     state["businesses"][0]["id"].as_str().unwrap().to_string()
 }
 
+#[tokio::test]
+async fn business_profile_can_be_created_and_edited_as_a_draft() {
+    let Some(app) = app().await else { return };
+    let owner = new_key();
+    let (status, state) = send(
+        &app,
+        &owner,
+        "POST",
+        "/api/businesses",
+        Some(json!({
+            "name": "Northwind Foods",
+            "owner_name": "Olive",
+            "description": "Family food business",
+            "industry": "Food production",
+            "registration_number": "NF-100",
+            "country": "Nigeria",
+            "address": "Lagos",
+            "website": "https://example.test",
+            "status": "draft"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    let id = state["businesses"][0]["id"].as_str().unwrap();
+    assert_eq!(state["businesses"][0]["industry"], "Food production");
+    assert_eq!(state["businesses"][0]["status"], "draft");
+
+    let (status, updated) = send(
+        &app,
+        &owner,
+        "PUT",
+        &format!("/api/businesses/{id}"),
+        Some(json!({
+            "name": "Northwind Foods Ltd",
+            "owner_name": "Olive",
+            "description": "Updated profile",
+            "industry": "Food production",
+            "registration_number": "NF-100",
+            "country": "Nigeria",
+            "address": "Lagos",
+            "website": "https://example.test",
+            "status": "draft"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["businesses"][0]["name"], "Northwind Foods Ltd");
+    assert_eq!(updated["businesses"][0]["description"], "Updated profile");
+}
+
 async fn invite(
     app: &axum::Router,
     by: &SigningKey,

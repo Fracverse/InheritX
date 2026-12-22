@@ -681,6 +681,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
         .layer(from_fn(optional_auth_middleware));
 
+    let business_document_routes = Router::new()
+        .route(
+            "/api/business-documents/upload",
+            post(kyc_documents::upload_business_document),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            kyc_documents::MAX_KYC_UPLOAD_BYTES * 2 + 1024,
+        ))
+        .layer(from_fn(signature_auth_middleware));
+
     // Loan lifecycle: admin JWT or wallet signature.
     let loan_lifecycle_routes = Router::new()
         .route(
@@ -792,6 +802,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/business-access", get(business_access::get_access))
         .route("/api/businesses", post(business_access::create_business))
         .route(
+            "/api/businesses/{id}",
+            put(business_access::update_business),
+        )
+        .route(
             "/api/businesses/{id}/collaborators",
             post(business_access::invite_collaborator),
         )
@@ -812,6 +826,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_document_routes)
         .merge(admin_routes)
         .merge(ai_routes)
         .merge(loan_lifecycle_routes)
