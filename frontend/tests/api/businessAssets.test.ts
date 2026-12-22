@@ -31,4 +31,23 @@ describe("BusinessAssetsAPI lifecycle", () => {
     expect(client.put).toHaveBeenCalledWith("/api/business-assets/asset-1", input, expect.anything());
     expect(client.delete).toHaveBeenCalledWith("/api/business-assets/asset-1", expect.anything());
   });
+
+  it("validates supporting documents and uploads the signed payload", async () => {
+    const client = fixtureClient();
+    const api = new BusinessAssetsAPI(client as never);
+    const pdf = new File(["%PDF-"], "deed.pdf", { type: "application/pdf" });
+    Object.defineProperty(pdf, "arrayBuffer", {
+      value: async () => new TextEncoder().encode("%PDF-").buffer,
+    });
+
+    await api.uploadDocument("asset-1", pdf, signer);
+    expect(client.post).toHaveBeenCalledWith(
+      "/api/business-assets/asset-1/documents",
+      expect.objectContaining({ filename: "deed.pdf", content_type: "application/pdf" }),
+      expect.anything(),
+    );
+
+    const unsupported = new File(["text"], "notes.txt", { type: "text/plain" });
+    await expect(api.uploadDocument("asset-1", unsupported, signer)).rejects.toThrow(/PDF, JPEG, or PNG/);
+  });
 });
