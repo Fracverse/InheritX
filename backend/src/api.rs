@@ -623,6 +623,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/kyc/{user_id}", get(admin_ops::get_kyc_status))
         .route("/api/admin/kyc/approve", post(admin_ops::approve_kyc))
         .route("/api/admin/kyc/reject", post(admin_ops::reject_kyc))
+        // Business ownership verification review workflow (BE-BS-04)
+        .route(
+            "/api/admin/business-verifications",
+            get(crate::business_succession::list_business_verifications_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}",
+            get(crate::business_succession::get_business_verification_by_id),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}/review",
+            post(crate::business_succession::review_business_verification),
+        )
         .route(
             "/api/admin/insurance-fund",
             get(admin_ops::get_insurance_fund_dashboard),
@@ -874,10 +887,29 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // enforce the caller's role within the business.
     let business_access_routes = Router::new()
         .route("/api/business-access", get(business_access::get_access))
-        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses",
+            get(crate::business_succession::list_business_profiles)
+                .post(business_access::create_business),
+        )
         .route(
             "/api/businesses/{id}",
-            put(business_access::update_business),
+            get(crate::business_succession::get_business_profile)
+                .put(business_access::update_business)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/business-profiles",
+            get(crate::business_succession::list_business_profiles)
+                .post(crate::business_succession::create_business_profile),
+        )
+        .route(
+            "/api/business-profiles/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(crate::business_succession::update_business_profile)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
         )
         .route(
             "/api/businesses/{id}/collaborators",
@@ -894,6 +926,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/businesses/{id}/collaborators/{collaborator_id}",
             delete(business_access::revoke_collaborator),
+        )
+        .route(
+            "/api/businesses/{id}/verification",
+            get(crate::business_succession::get_business_verification_status),
+        )
+        .route(
+            "/api/businesses/{id}/verification/submit",
+            post(crate::business_succession::submit_business_verification),
         )
         .route_layer(from_fn(signature_auth_middleware));
 
@@ -1823,6 +1863,40 @@ async fn create_business_succession_plan(
     match sqlx::query_scalar::<_, Uuid>("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
         .bind(&wallet).bind(business_id).bind(&payload).fetch_one(&state.db_pool).await {
         Ok(id) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct BusinessSuccessionPlanDetails {
+    id: Uuid,
+    business_id: Uuid,
+    configuration: serde_json::Value,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+async fn get_business_succession_plan(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(plan_id): Path<Uuid>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    match sqlx::query_as::<_, BusinessSuccessionPlanDetails>(
+        "SELECT id, business_id, configuration, status, created_at, updated_at
+           FROM business_succession_plans WHERE id = $1 AND owner_wallet = $2",
+    )
+    .bind(plan_id)
+    .bind(wallet)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(plan)) => Json(plan).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const signMessage = vi.fn(async () => "ab".repeat(64));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("@/context/WalletContext", () => ({ useWallet: () => ({ address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", signMessage }) }));
 
 import BusinessPlanWizardPage from "@/app/asset-owner/business-plans/new/page";
