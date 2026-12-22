@@ -44,8 +44,8 @@ use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
 use crate::{
-    admin_ops, ai_optimization, business_access, kyc_documents, plan_documents, plan_ops,
-    will_documents,
+    admin_ops, ai_optimization, business_access, business_succession_rules, business_verification,
+    kyc_documents, plan_documents, plan_ops, will_documents,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,6 +592,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/succession-invitations/respond", post(respond_to_successor_invitation))
         .route("/api/succession-invitations", get(list_recipient_invitations))
         .route("/api/succession-invitations/{token}", get(get_recipient_invitation))
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/allocations",
+            get(business_succession_rules::get_allocations)
+                .put(business_succession_rules::update_allocations),
+        )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
         .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))
@@ -652,6 +657,23 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/emergency/risk-override",
             post(admin_ops::set_risk_override),
+        )
+        // Business ownership verification review (Issue #1310)
+        .route(
+            "/api/admin/business-verifications",
+            get(business_verification::list_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}",
+            get(business_verification::get_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/review",
+            post(business_verification::review_verification),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/documents/{document_id}/download",
+            get(business_verification::download_for_review),
         )
         .route_layer(from_fn(jwt_auth_middleware));
 
@@ -963,9 +985,34 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
         .route_layer(from_fn(signature_auth_middleware));
 
+    // Business ownership verification evidence. Wallet signature only; reviews
+    // are admin routes above.
+    let business_verification_routes = Router::new()
+        .route(
+            "/api/businesses/{business_id}/verification",
+            get(business_verification::get_verification),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents",
+            post(business_verification::upload_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents/{document_id}/download",
+            get(business_verification::download_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/submit",
+            post(business_verification::submit_verification),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            business_assets::MAX_ASSET_UPLOAD_BODY_BYTES,
+        ))
+        .route_layer(from_fn(signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_verification_routes)
         .merge(business_document_routes)
         .merge(business_asset_routes)
         .merge(admin_routes)
@@ -1840,6 +1887,11 @@ async fn create_business_succession_plan(
     };
     if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
         return status.into_response();
+    }
+    if let Some(rejection) =
+        business_succession_rules::submission_rejection(&state.db_pool, business_id, &payload).await
+    {
+        return rejection;
     }
     if !valid_business_succession_payload(&payload) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();

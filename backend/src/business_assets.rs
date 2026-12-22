@@ -107,7 +107,7 @@ pub const MAX_ASSET_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
 /// Base64 expansion plus JSON keys and a small UTF-8 filename allowance.
 pub const MAX_ASSET_UPLOAD_BODY_BYTES: usize = 14 * 1024 * 1024;
 
-fn decode_asset_document(input: &AssetDocumentUpload) -> Result<Vec<u8>, AccessError> {
+pub(crate) fn decode_asset_document(input: &AssetDocumentUpload) -> Result<Vec<u8>, AccessError> {
     if input.document_type != "supporting_evidence"
         || !matches!(
             input.content_type.as_str(),
@@ -362,7 +362,7 @@ pub async fn get_asset(
 }
 
 /// Makes a stored name safe to embed in a quoted `Content-Disposition` value.
-fn header_safe_filename(filename: &str) -> String {
+pub(crate) fn header_safe_filename(filename: &str) -> String {
     filename
         .chars()
         .map(|c| {
