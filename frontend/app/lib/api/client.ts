@@ -69,9 +69,10 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public statusCode?: number,
-    public response?: any
+    public response?: any,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = "ApiError";
   }
 }
@@ -299,7 +300,7 @@ export class ApiClient {
         }
 
         if (error instanceof Error) {
-          throw new ApiError(error.message);
+          throw new ApiError(error.message, undefined, undefined, { cause: error });
         }
         throw new ApiError("An unknown error occurred");
       }
@@ -310,7 +311,9 @@ export class ApiClient {
       throw lastError;
     }
     if (lastError instanceof Error) {
-      throw new ApiError(lastError.message);
+      throw new ApiError(lastError.message, undefined, undefined, {
+        cause: lastError,
+      });
     }
     throw new ApiError("Request failed after all retry attempts");
   }
