@@ -103,11 +103,17 @@ pub struct AssetDocumentUpload {
     pub content_base64: String,
 }
 
+pub const MAX_ASSET_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Base64 expansion plus JSON keys and a small UTF-8 filename allowance.
+pub const MAX_ASSET_UPLOAD_BODY_BYTES: usize = 14 * 1024 * 1024;
+
 fn decode_asset_document(input: &AssetDocumentUpload) -> Result<Vec<u8>, AccessError> {
-    if !matches!(
-        input.content_type.as_str(),
-        "application/pdf" | "image/jpeg" | "image/png"
-    ) || input.filename.trim().is_empty()
+    if input.document_type != "supporting_evidence"
+        || !matches!(
+            input.content_type.as_str(),
+            "application/pdf" | "image/jpeg" | "image/png"
+        )
+        || input.filename.trim().is_empty()
         || input.filename.len() > 200
     {
         return Err(AccessError::Rejected(
@@ -119,10 +125,22 @@ fn decode_asset_document(input: &AssetDocumentUpload) -> Result<Vec<u8>, AccessE
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&input.content_base64)
         .map_err(|_| AccessError::Rejected(StatusCode::BAD_REQUEST, "Invalid document encoding"))?;
-    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_DOCUMENT_BYTES {
         return Err(AccessError::Rejected(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Documents must be 10 MB or smaller",
+        ));
+    }
+    let signature_matches = match input.content_type.as_str() {
+        "application/pdf" => bytes.starts_with(b"%PDF-"),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+        _ => false,
+    };
+    if !signature_matches {
+        return Err(AccessError::Rejected(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Document content does not match its declared type",
         ));
     }
     Ok(bytes)

@@ -857,6 +857,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/business-assets/{id}/documents",
             post(business_assets::upload_asset_document),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            business_assets::MAX_ASSET_UPLOAD_BODY_BYTES,
+        ))
         .route_layer(from_fn(signature_auth_middleware));
 
     let router = Router::new()
