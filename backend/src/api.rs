@@ -574,6 +574,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(create_business_succession_plan),
         )
         .route(
+            "/api/business-succession-plans/{plan_id}",
+            get(get_business_succession_plan),
+        )
+        .route(
             "/api/businesses/{business_id}/succession-plans/{plan_id}/successors",
             get(list_business_successors).post(create_business_successor),
         )
@@ -1832,7 +1836,7 @@ async fn create_business_succession_plan(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<UserContext>,
     Path(business_id): Path<Uuid>,
-    Json(payload): Json<serde_json::Value>,
+    Json(mut payload): Json<serde_json::Value>,
 ) -> Response {
     let wallet = match business_access::caller_wallet(&ctx) {
         Ok(wallet) => wallet,
@@ -1841,30 +1845,119 @@ async fn create_business_succession_plan(
     if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
         return status.into_response();
     }
-    if !valid_business_succession_payload(&payload) {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    }
-    for value in payload
-        .get("assets")
-        .and_then(serde_json::Value::as_array)
-        .expect("validated assets")
-    {
-        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-        };
-        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
-            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
-            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        if !eligible {
-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    let asset_ids = succession_asset_ids(&payload, business_id);
+    let Some(asset_ids) = asset_ids.filter(|_| valid_business_succession_payload(&payload)) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "The plan is incomplete or invalid. Check its assets, successors, allocations and conditions."
+            })),
+        )
+            .into_response();
+    };
+    // Stored in canonical form because assignment checks match on the text.
+    payload["assets"] = serde_json::json!(asset_ids);
+    match store_business_succession_plan(&state, &wallet, business_id, &asset_ids, &payload).await {
+        Ok(Ok(id)) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
+        Ok(Err(ineligible)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "Some selected assets cannot be included in this plan.",
+                "ineligible_assets": ineligible,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Storing a business succession plan failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
-    match sqlx::query_scalar::<_, Uuid>("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
-        .bind(&wallet).bind(business_id).bind(&payload).fetch_one(&state.db_pool).await {
-        Ok(id) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+}
+
+/// Stores the plan, or returns the assets that make it unacceptable.
+async fn store_business_succession_plan(
+    state: &AppState,
+    wallet: &str,
+    business_id: Uuid,
+    asset_ids: &[Uuid],
+    configuration: &serde_json::Value,
+) -> Result<Result<Uuid, Vec<business_assets::IneligibleAsset>>, sqlx::Error> {
+    let mut tx = state.db_pool.begin().await?;
+    let ineligible =
+        business_assets::lock_and_find_ineligible(&mut tx, business_id, asset_ids).await?;
+    if !ineligible.is_empty() {
+        return Ok(Err(ineligible));
     }
+    let id = sqlx::query_scalar("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
+        .bind(wallet).bind(business_id).bind(configuration).fetch_one(&mut *tx).await?;
+    // Invitations and their status hang off these rows.
+    for successor in configuration["successors"].as_array().into_iter().flatten() {
+        let text = |key: &str| successor[key].as_str().unwrap_or_default().trim();
+        sqlx::query(
+            "WITH successor AS ( \
+                INSERT INTO business_succession_successors(business_id, plan_id, name, email, wallet_address, relationship, allocation_bps) \
+                VALUES ($1, $2, $3, lower($4), NULLIF($5, ''), $6, $7) RETURNING id) \
+             INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) \
+             SELECT $2, id, $8, 'created' FROM successor",
+        )
+        .bind(business_id)
+        .bind(id)
+        .bind(text("name"))
+        .bind(text("email"))
+        .bind(text("wallet"))
+        .bind(text("relationship"))
+        .bind(successor["allocation"].as_i64().unwrap_or_default() as i32 * 100)
+        .bind(wallet)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Ok(id))
+}
+
+/// The plan's assets, or `None` if there are none, any is malformed or
+/// repeated, or the plan was written for a different business.
+fn succession_asset_ids(payload: &serde_json::Value, business_id: Uuid) -> Option<Vec<Uuid>> {
+    if let Some(declared) = payload.get("businessId") {
+        if Uuid::parse_str(declared.as_str()?).ok()? != business_id {
+            return None;
+        }
+    }
+    let ids = payload
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .map(|id| Uuid::parse_str(id.as_str()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let unique: HashSet<_> = ids.iter().collect();
+    (!ids.is_empty() && unique.len() == ids.len()).then_some(ids)
+}
+
+/// Mirrors `validateSuccessors` in the frontend: a name, a relationship, a
+/// well-formed email and, when given, a valid Stellar account.
+fn valid_plan_successor(successor: &serde_json::Value) -> bool {
+    let text = |key: &str| {
+        successor
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+    };
+    let has_text = |key: &str, max| (1..=max).contains(&text(key).chars().count());
+    let email = text("email");
+    let valid_email = email.len() <= 254
+        && !email.contains(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && domain.split('.').all(|label| !label.is_empty())
+        });
+    let wallet = text("wallet");
+    has_text("name", 120)
+        && has_text("relationship", 100)
+        && valid_email
+        && (wallet.is_empty() || stellar_strkey::ed25519::PublicKey::from_string(wallet).is_ok())
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1915,19 +2008,14 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
         .get("condition")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|value| !value.is_empty());
-    let valid_successors = successors.iter().all(|item| {
-        item.get("name")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-            && item
-                .get("email")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|value| value.contains('@'))
-            && item
-                .get("allocation")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|value| (1..=100).contains(&value))
-    });
+    let valid_successors = successors.len() <= 10
+        && successors.iter().all(|item| {
+            valid_plan_successor(item)
+                && item
+                    .get("allocation")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|value| (1..=100).contains(&value))
+        });
     let total: i64 = successors
         .iter()
         .map(|item| {
@@ -1940,8 +2028,14 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
     let unique_emails = successors.iter().all(|item| {
         item.get("email")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|email| emails.insert(email.to_lowercase()))
+            .is_some_and(|email| emails.insert(email.trim().to_lowercase()))
     });
+    let mut wallets = HashSet::new();
+    let unique_wallets = successors
+        .iter()
+        .filter_map(|item| item.get("wallet")?.as_str().map(str::trim))
+        .filter(|wallet| !wallet.is_empty())
+        .all(|wallet| wallets.insert(wallet));
     let valid_guardians = payload
         .get("guardianCount")
         .and_then(serde_json::Value::as_u64)
@@ -1949,6 +2043,7 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
     !successors.is_empty()
         && valid_successors
         && unique_emails
+        && unique_wallets
         && valid_guardians
         && valid_condition
         && total == 100
@@ -1958,14 +2053,18 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod business_succession_payload_tests {
-    use super::{valid_business_succession_payload, valid_successor_input, BusinessSuccessorInput};
+    use super::{
+        succession_asset_ids, valid_business_succession_payload, valid_successor_input,
+        BusinessSuccessorInput,
+    };
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn accepts_complete_successor_allocations_and_conditions() {
         let payload = json!({"assets": ["asset-1"], "successors": [
-            {"name": "A", "email": "a@example.test", "allocation": 60},
-            {"name": "B", "email": "b@example.test", "allocation": 40}
+            {"name": "A", "email": "a@example.test", "relationship": "Partner", "allocation": 60},
+            {"name": "B", "email": "b@example.test", "relationship": "Partner", "allocation": 40}
         ], "condition": "owner_death", "guardianCount": 1});
         assert!(valid_business_succession_payload(&payload));
     }
@@ -1976,13 +2075,13 @@ mod business_succession_payload_tests {
             &json!({"assets": [], "successors": [], "condition": "owner_death"})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"bad","allocation":100}], "condition":"owner_death"})
+            &json!({"assets": [], "successors": [{"name":"A","email":"bad","relationship":"Partner","allocation":100}], "condition":"owner_death", "guardianCount":1})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":90}], "condition":"owner_death"})
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","relationship":"Partner","allocation":90}], "condition":"owner_death", "guardianCount":1})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":50},{"name":"B","email":"A@b.test","allocation":50}], "condition":"owner_death", "guardianCount":1})
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","relationship":"Partner","allocation":50},{"name":"B","email":"A@b.test","relationship":"Partner","allocation":50}], "condition":"owner_death", "guardianCount":1})
         ));
     }
 
@@ -2007,6 +2106,54 @@ mod business_succession_payload_tests {
             ..valid
         };
         assert!(!valid_successor_input(&invalid_allocation));
+    }
+
+    #[test]
+    fn rejects_incomplete_malformed_or_duplicate_successors() {
+        let wallet = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let plan = |first: serde_json::Value, second_wallet: &str| {
+            let mut a = json!({"name": "A", "email": "a@b.test", "wallet": wallet, "relationship": "Partner", "allocation": 50});
+            for (key, value) in first.as_object().unwrap() {
+                a[key] = value.clone();
+            }
+            json!({"assets": ["asset-1"], "condition": "owner_death", "guardianCount": 1, "successors": [
+                a, {"name": "B", "email": "b@b.test", "wallet": second_wallet, "relationship": "Child", "allocation": 50}
+            ]})
+        };
+        assert!(valid_business_succession_payload(&plan(json!({}), "")));
+        assert!(!valid_business_succession_payload(&plan(
+            json!({}),
+            &wallet
+        )));
+        for change in [
+            json!({"relationship": " "}),
+            json!({"name": ""}),
+            json!({"wallet": "GNOTAWALLET"}),
+            json!({"email": "a@b"}),
+            json!({"email": "a b@c.test"}),
+            json!({"email": " B@b.test "}),
+        ] {
+            assert!(
+                !valid_business_succession_payload(&plan(change.clone(), "")),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn asset_ids_must_be_present_unique_and_for_the_same_business() {
+        let business = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        let upper = asset.to_string().to_uppercase();
+        let ids = |payload| succession_asset_ids(&payload, business);
+        assert_eq!(
+            ids(json!({"businessId": business, "assets": [upper]})),
+            Some(vec![asset])
+        );
+        assert_eq!(ids(json!({"assets": [asset, upper]})), None);
+        assert_eq!(ids(json!({"assets": []})), None);
+        assert_eq!(ids(json!({"assets": ["asset-1"]})), None);
+        assert_eq!(ids(json!({"businessId": asset, "assets": [asset]})), None);
     }
 }
 
