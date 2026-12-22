@@ -31,6 +31,7 @@ use crate::auth::{
     jwt_any_or_signature_auth_middleware, jwt_auth_middleware, jwt_or_signature_auth_middleware,
     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
 };
+use crate::business_assets;
 use crate::cache::PlanCache;
 use crate::kyc_webhook::kyc_webhook_handler;
 #[cfg(feature = "metrics")]
@@ -844,7 +845,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/business-assets/{id}",
-            get(business_assets::get_asset).put(business_assets::update_business_asset).delete(business_assets::remove_asset),
+            get(business_assets::get_asset)
+                .put(business_assets::update_business_asset)
+                .delete(business_assets::remove_asset),
         )
         .route(
             "/api/business-assets/{id}/documents/{document_id}/download",

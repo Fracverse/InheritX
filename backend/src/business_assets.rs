@@ -172,15 +172,25 @@ pub async fn create_business_asset(
 
 /// Update a registered asset, while it is not bound to an active succession plan.
 pub async fn update_business_asset(
-    State(state): State<Arc<AppState>>, Extension(ctx): Extension<UserContext>, Path(asset_id): Path<Uuid>, Json(input): Json<CreateBusinessAsset>,
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(asset_id): Path<Uuid>,
+    Json(input): Json<CreateBusinessAsset>,
 ) -> Result<Response, AccessError> {
     validate_asset(&input)?;
     let wallet = caller_wallet(&ctx)?;
-    let role: Option<Role> = sqlx::query_scalar(CALLER_ROLE_SQL).bind(asset_id).bind(&wallet).fetch_optional(&state.db_pool).await?;
+    let role: Option<Role> = sqlx::query_scalar(CALLER_ROLE_SQL)
+        .bind(asset_id)
+        .bind(&wallet)
+        .fetch_optional(&state.db_pool)
+        .await?;
     require(role, Permission::EditSuccession)?;
     let plans = fetch_plans(&state.db_pool, asset_id).await?;
     if plans.iter().any(|plan| plan.blocks_removal) {
-        return Err(AccessError::Rejected(StatusCode::CONFLICT, "Assets assigned to an active succession plan cannot be edited"));
+        return Err(AccessError::Rejected(
+            StatusCode::CONFLICT,
+            "Assets assigned to an active succession plan cannot be edited",
+        ));
     }
     let row = sqlx::query_as::<_, BusinessAssetRow>("UPDATE business_assets SET name=$2, category=$3, description=$4, declared_legal_owner=$5, ownership_share_bps=$6, estimated_value=$7::numeric, currency=$8, ledger_type=$9, network=$10, contract_address=$11, transfer_restrictions=$12, updated_at=NOW() WHERE id=$1 AND removed_at IS NULL RETURNING id, business_id, (SELECT name FROM businesses WHERE id=business_id) AS business_name, registered_by, name, category, description, declared_legal_owner, ownership_share_bps, estimated_value::text AS estimated_value, currency, valued_at, ledger_type, network, contract_address, verification_status, verified_at, transfer_restrictions, created_at, updated_at")
         .bind(asset_id).bind(input.name.trim()).bind(input.category.trim()).bind(input.description.trim()).bind(input.declared_legal_owner).bind(input.ownership_share_bps).bind(input.estimated_value).bind(input.currency).bind(input.ledger_type).bind(input.network).bind(input.contract_address).bind(input.transfer_restrictions).fetch_optional(&state.db_pool).await?.ok_or(not_found("Asset not found"))?;
@@ -386,5 +396,35 @@ mod tests {
             header_safe_filename("deed\"\r\nX-Evil: 1.pdf"),
             "deed___X-Evil_ 1.pdf"
         );
+    }
+
+    fn valid_input() -> CreateBusinessAsset {
+        CreateBusinessAsset {
+            name: "Factory shares".into(),
+            category: "shares".into(),
+            description: "Holding".into(),
+            declared_legal_owner: None,
+            ownership_share_bps: Some(5000),
+            estimated_value: Some("100.00".into()),
+            currency: Some("USD".into()),
+            ledger_type: "off_chain".into(),
+            network: None,
+            contract_address: None,
+            transfer_restrictions: vec![],
+        }
+    }
+
+    #[test]
+    fn accepts_valid_registration_and_rejects_invalid_values() {
+        assert!(validate_asset(&valid_input()).is_ok());
+        let mut invalid = valid_input();
+        invalid.name = "  ".into();
+        assert!(validate_asset(&invalid).is_err());
+        let mut invalid = valid_input();
+        invalid.ownership_share_bps = Some(10_001);
+        assert!(validate_asset(&invalid).is_err());
+        let mut invalid = valid_input();
+        invalid.ledger_type = "on_chain".into();
+        assert!(validate_asset(&invalid).is_err());
     }
 }
