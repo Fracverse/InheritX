@@ -38,7 +38,7 @@ export default function BusinessAssetsPage() {
         declared_legal_owner: owner.trim() || null,
         ownership_share_bps: share ? Math.round(Number(share) * 100) : null,
         estimated_value: value || null, currency: value ? currency : null,
-        ledger_type: "off_chain", network: null, contract_address: null,
+        ledger_type: "off_chain" as const, network: null, contract_address: null,
         transfer_restrictions: [],
       };
       if (editingId) await businessAssetsAPI.updateBusinessAsset(editingId, input, signer);
