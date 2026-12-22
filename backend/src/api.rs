@@ -569,8 +569,25 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .delete(delete_business_succession_draft),
         )
         .route(
+            "/api/businesses/{business_id}/succession/overview",
+            get(crate::business_succession::get_business_succession_overview),
+        )
+        .route(
             "/api/businesses/{business_id}/succession-plans",
-            post(create_business_succession_plan),
+            get(crate::business_succession::list_business_succession_plans)
+                .post(create_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}",
+            get(crate::business_succession::get_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/transition",
+            post(crate::business_succession::transition_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/approvals",
+            post(crate::business_succession::record_business_succession_approval),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
