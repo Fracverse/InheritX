@@ -95,7 +95,7 @@ pub struct CreateBusinessAsset {
     pub transfer_restrictions: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AssetDocumentUpload {
     pub document_type: String,
     pub filename: String,
@@ -487,7 +487,7 @@ mod tests {
             content_type: "application/pdf".into(),
             content_base64: "JVBERi0=".into(),
         };
-        assert_eq!(decode_asset_document(&valid).unwrap(), b"%PDF");
+        assert_eq!(decode_asset_document(&valid).unwrap(), b"%PDF-");
         let mut invalid = valid.clone();
         invalid.content_type = "text/plain".into();
         assert!(decode_asset_document(&invalid).is_err());
