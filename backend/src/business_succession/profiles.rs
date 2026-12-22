@@ -5,6 +5,7 @@
 //! PostgreSQL table.
 
 use crate::business_succession::domain::{BusinessProfileStatus, DomainError};
+use crate::business_succession::events::{record_event_in_tx, DomainEvent, DomainEventType};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -12,6 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -22,6 +24,8 @@ pub const MAX_REGISTRATION_NUMBER_CHARS: usize = 120;
 pub const MAX_JURISDICTION_CHARS: usize = 120;
 pub const MAX_ADDRESS_CHARS: usize = 500;
 pub const MAX_WEBSITE_CHARS: usize = 300;
+pub const DEFAULT_PAGE_SIZE: u32 = 20;
+pub const MAX_PAGE_SIZE: u32 = 100;
 
 const PG_UNIQUE_VIOLATION: &str = "23505";
 
@@ -29,11 +33,15 @@ const PG_UNIQUE_VIOLATION: &str = "23505";
 pub enum BusinessProfileError {
     #[error("invalid business profile: {0}")]
     Validation(String),
+    #[error("invalid business profile payload")]
+    ValidationFields(BTreeMap<String, String>),
     #[error("a business with registration number '{registration_number}' in '{jurisdiction}' is already registered")]
     DuplicateRegistration {
         registration_number: String,
         jurisdiction: String,
     },
+    #[error("business cannot be archived: {0}")]
+    ArchiveBlocked(String),
     #[error("business profile not found")]
     NotFound,
     #[error("{0}")]
@@ -45,10 +53,10 @@ pub enum BusinessProfileError {
 impl BusinessProfileError {
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::Validation(_) => StatusCode::BAD_REQUEST,
-            Self::DuplicateRegistration { .. } | Self::InvalidStatusTransition(_) => {
-                StatusCode::CONFLICT
-            }
+            Self::Validation(_) | Self::ValidationFields(_) => StatusCode::BAD_REQUEST,
+            Self::DuplicateRegistration { .. }
+            | Self::ArchiveBlocked(_)
+            | Self::InvalidStatusTransition(_) => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -81,12 +89,58 @@ impl From<sqlx::Error> for BusinessProfileError {
 impl IntoResponse for BusinessProfileError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        let message = match &self {
-            Self::Database(_) => "An internal database error occurred".to_string(),
-            other => other.to_string(),
-        };
-        (status, Json(json!({ "error": message }))).into_response()
+        match self {
+            Self::ValidationFields(errors) => (
+                status,
+                Json(json!({
+                    "error": "Invalid business profile payload",
+                    "errors": errors,
+                })),
+            )
+                .into_response(),
+            Self::Database(_) => (
+                status,
+                Json(json!({ "error": "An internal database error occurred" })),
+            )
+                .into_response(),
+            other => (status, Json(json!({ "error": other.to_string() }))).into_response(),
+        }
     }
+}
+
+/// Pagination metadata returned by list endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaginationMeta {
+    pub page: u32,
+    pub limit: u32,
+    pub total: i64,
+    pub total_pages: u32,
+}
+
+impl PaginationMeta {
+    pub fn new(page: u32, limit: u32, total: i64) -> Self {
+        let safe_page = page.max(1);
+        let safe_limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let safe_total = total.max(0);
+        let total_pages = if safe_total == 0 {
+            0
+        } else {
+            ((safe_total as u64 + safe_limit as u64 - 1) / safe_limit as u64) as u32
+        };
+        Self {
+            page: safe_page,
+            limit: safe_limit,
+            total: safe_total,
+            total_pages,
+        }
+    }
+}
+
+/// Paginated list wrapper for business profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaginatedBusinessProfiles {
+    pub items: Vec<BusinessProfile>,
+    pub pagination: PaginationMeta,
 }
 
 /// Persistent row in the `businesses` table.
@@ -636,5 +690,397 @@ impl BusinessProfileRepository {
                 )
             })?
             .ok_or(BusinessProfileError::NotFound)
+    }
+
+    /// Creates a business profile and atomically registers the caller as its
+    /// active `owner` in `business_collaborators`, appends a `business_created`
+    /// access event, and writes a `BusinessCreated` outbox event.
+    pub async fn create_with_owner(
+        &self,
+        input: &CreateBusinessProfileInput,
+        owner_name: &str,
+    ) -> Result<BusinessProfile, BusinessProfileError> {
+        validate_create_profile_fields(input, owner_name)?;
+
+        let status = input.status.unwrap_or(BusinessProfileStatus::Draft);
+        let jurisdiction = if input.jurisdiction.trim().is_empty() {
+            input.country.trim()
+        } else {
+            input.jurisdiction.trim()
+        };
+        let country = if input.country.trim().is_empty() {
+            jurisdiction
+        } else {
+            input.country.trim()
+        };
+        let clean_owner_name = if owner_name.trim().is_empty() {
+            "Owner"
+        } else {
+            owner_name.trim()
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let insert_query = format!(
+            "INSERT INTO businesses (
+                owner_account, name, description, industry, registration_number,
+                jurisdiction, country, address, website, logo_url, status
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING {PROFILE_COLUMNS}"
+        );
+
+        let profile = sqlx::query_as::<_, BusinessProfile>(&insert_query)
+            .bind(input.owner_account.trim())
+            .bind(input.name.trim())
+            .bind(input.description.trim())
+            .bind(input.industry.trim())
+            .bind(input.registration_number.trim())
+            .bind(jurisdiction)
+            .bind(country)
+            .bind(input.address.trim())
+            .bind(input.website.trim())
+            .bind(input.logo_url.trim())
+            .bind(status)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| {
+                BusinessProfileError::from_db_error(err, &input.registration_number, jurisdiction)
+            })?;
+
+        sqlx::query(
+            "INSERT INTO business_collaborators (business_id, name, wallet_address, role, status)
+             VALUES ($1, $2, $3, 'owner', 'active')",
+        )
+        .bind(profile.id)
+        .bind(clean_owner_name)
+        .bind(&profile.owner_account)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO business_access_events
+                (business_id, action, actor_name, actor_wallet, target_name, target_wallet, new_role)
+             VALUES ($1, 'business_created', $2, $3, $2, $3, 'owner')",
+        )
+        .bind(profile.id)
+        .bind(clean_owner_name)
+        .bind(&profile.owner_account)
+        .execute(&mut *tx)
+        .await?;
+
+        let event = DomainEvent::new(
+            profile.id,
+            "business",
+            profile.id,
+            DomainEventType::BusinessCreated,
+            &profile.owner_account,
+            json!({
+                "name": profile.name,
+                "status": profile.status.as_str(),
+                "jurisdiction": profile.jurisdiction,
+            }),
+        );
+        record_event_in_tx(&mut tx, &event).await?;
+
+        tx.commit().await?;
+        Ok(profile)
+    }
+
+    /// Lists active (non-deleted) business profiles that `wallet` belongs to
+    /// as an active collaborator, with pagination and optional status filter.
+    pub async fn list_for_member_paginated(
+        &self,
+        wallet: &str,
+        status: Option<BusinessProfileStatus>,
+        page: u32,
+        limit: u32,
+    ) -> Result<PaginatedBusinessProfiles, BusinessProfileError> {
+        let safe_page = page.max(1);
+        let safe_limit = limit.clamp(1, MAX_PAGE_SIZE);
+        let offset = i64::from(safe_page - 1) * i64::from(safe_limit);
+
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM businesses b
+             INNER JOIN business_collaborators c
+                ON c.business_id = b.id
+               AND c.wallet_address = $1
+               AND c.status = 'active'
+             WHERE b.deleted_at IS NULL
+               AND ($2::text IS NULL OR b.status = $2)",
+        )
+        .bind(wallet.trim())
+        .bind(status.map(BusinessProfileStatus::as_str))
+        .fetch_one(&self.pool)
+        .await?;
+
+        let items_query = format!(
+            "SELECT b.id, b.owner_account, b.name, b.description, b.industry,
+                    b.registration_number, b.jurisdiction, b.country, b.address,
+                    b.website, b.logo_url, b.registration_documents, b.status,
+                    b.created_at, b.updated_at, b.deleted_at
+             FROM businesses b
+             INNER JOIN business_collaborators c
+                ON c.business_id = b.id
+               AND c.wallet_address = $1
+               AND c.status = 'active'
+             WHERE b.deleted_at IS NULL
+               AND ($2::text IS NULL OR b.status = $2)
+             ORDER BY b.created_at DESC, b.id DESC
+             LIMIT $3 OFFSET $4"
+        );
+
+        let items = sqlx::query_as::<_, BusinessProfile>(&items_query)
+            .bind(wallet.trim())
+            .bind(status.map(BusinessProfileStatus::as_str))
+            .bind(i64::from(safe_limit))
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(PaginatedBusinessProfiles {
+            items,
+            pagination: PaginationMeta::new(safe_page, safe_limit, total),
+        })
+    }
+
+    /// Archives (soft-deletes) a business profile if and only if it has no
+    /// active/non-terminal succession plans or linked active inheritance plans.
+    pub async fn archive_if_eligible(
+        &self,
+        id: Uuid,
+        actor_wallet: &str,
+    ) -> Result<BusinessProfile, BusinessProfileError> {
+        let mut tx = self.pool.begin().await?;
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM businesses WHERE id = $1 AND deleted_at IS NULL FOR UPDATE)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(BusinessProfileError::NotFound);
+        }
+
+        let blocking_succession_plans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM business_succession_plans
+             WHERE business_id = $1
+               AND status NOT IN ('completed', 'cancelled')",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if blocking_succession_plans > 0 {
+            return Err(BusinessProfileError::ArchiveBlocked(format!(
+                "{blocking_succession_plans} active or in-progress business succession plan(s) must be completed or cancelled before archiving"
+            )));
+        }
+
+        let blocking_linked_plans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM business_plan_links bpl
+             INNER JOIN plans p ON p.id = bpl.plan_id
+             WHERE bpl.business_id = $1
+               AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if blocking_linked_plans > 0 {
+            return Err(BusinessProfileError::ArchiveBlocked(format!(
+                "{blocking_linked_plans} active linked inheritance plan(s) block archival"
+            )));
+        }
+
+        let update_query = format!(
+            "UPDATE businesses
+             SET deleted_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND deleted_at IS NULL
+             RETURNING {PROFILE_COLUMNS}"
+        );
+        let archived = sqlx::query_as::<_, BusinessProfile>(&update_query)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let event = DomainEvent::new(
+            id,
+            "business",
+            id,
+            DomainEventType::BusinessProfileUpdated,
+            actor_wallet,
+            json!({
+                "archived": true,
+                "deleted_at": archived.deleted_at,
+            }),
+        );
+        record_event_in_tx(&mut tx, &event).await?;
+
+        tx.commit().await?;
+        Ok(archived)
+    }
+}
+
+/// Validates a [`CreateBusinessProfileInput`] and collects all field errors
+/// into a structured map for HTTP `400 Bad Request` responses.
+pub fn validate_create_profile_fields(
+    input: &CreateBusinessProfileInput,
+    owner_name: &str,
+) -> Result<(), BusinessProfileError> {
+    let mut errors = BTreeMap::new();
+
+    if input.owner_account.trim().is_empty() {
+        errors.insert(
+            "owner_account".to_string(),
+            "Owner account identifier is required".to_string(),
+        );
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > MAX_BUSINESS_NAME_CHARS {
+        errors.insert(
+            "name".to_string(),
+            format!("Name must be between 1 and {MAX_BUSINESS_NAME_CHARS} characters"),
+        );
+    }
+    if owner_name.chars().count() > MAX_BUSINESS_NAME_CHARS {
+        errors.insert(
+            "owner_name".to_string(),
+            format!("Owner name must be {MAX_BUSINESS_NAME_CHARS} characters or fewer"),
+        );
+    }
+    if input.description.chars().count() > MAX_DESCRIPTION_CHARS {
+        errors.insert(
+            "description".to_string(),
+            format!("Description must be {MAX_DESCRIPTION_CHARS} characters or fewer"),
+        );
+    }
+    if input.industry.chars().count() > MAX_INDUSTRY_CHARS {
+        errors.insert(
+            "industry".to_string(),
+            format!("Industry must be {MAX_INDUSTRY_CHARS} characters or fewer"),
+        );
+    }
+    if input.registration_number.chars().count() > MAX_REGISTRATION_NUMBER_CHARS {
+        errors.insert(
+            "registration_number".to_string(),
+            format!(
+                "Registration number must be {MAX_REGISTRATION_NUMBER_CHARS} characters or fewer"
+            ),
+        );
+    }
+    if input.jurisdiction.chars().count() > MAX_JURISDICTION_CHARS {
+        errors.insert(
+            "jurisdiction".to_string(),
+            format!("Jurisdiction must be {MAX_JURISDICTION_CHARS} characters or fewer"),
+        );
+    }
+    if input.address.chars().count() > MAX_ADDRESS_CHARS {
+        errors.insert(
+            "address".to_string(),
+            format!("Address must be {MAX_ADDRESS_CHARS} characters or fewer"),
+        );
+    }
+    if let Err(BusinessProfileError::Validation(msg)) = validate_url("website", &input.website) {
+        errors.insert("website".to_string(), msg);
+    }
+    if let Err(BusinessProfileError::Validation(msg)) = validate_url("logo_url", &input.logo_url) {
+        errors.insert("logo_url".to_string(), msg);
+    }
+    if let Some(status) = input.status {
+        if !matches!(
+            status,
+            BusinessProfileStatus::Draft | BusinessProfileStatus::Pending
+        ) {
+            errors.insert(
+                "status".to_string(),
+                "Initial business profile status must be 'draft' or 'pending'".to_string(),
+            );
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(BusinessProfileError::ValidationFields(errors))
+    }
+}
+
+/// Validates an [`UpdateBusinessProfileInput`] and collects all field errors
+/// into a structured map for HTTP `400 Bad Request` responses.
+pub fn validate_update_profile_fields(
+    input: &UpdateBusinessProfileInput,
+) -> Result<(), BusinessProfileError> {
+    let mut errors = BTreeMap::new();
+
+    if let Some(name) = &input.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_BUSINESS_NAME_CHARS {
+            errors.insert(
+                "name".to_string(),
+                format!("Name must be between 1 and {MAX_BUSINESS_NAME_CHARS} characters"),
+            );
+        }
+    }
+    if let Some(desc) = &input.description {
+        if desc.chars().count() > MAX_DESCRIPTION_CHARS {
+            errors.insert(
+                "description".to_string(),
+                format!("Description must be {MAX_DESCRIPTION_CHARS} characters or fewer"),
+            );
+        }
+    }
+    if let Some(industry) = &input.industry {
+        if industry.chars().count() > MAX_INDUSTRY_CHARS {
+            errors.insert(
+                "industry".to_string(),
+                format!("Industry must be {MAX_INDUSTRY_CHARS} characters or fewer"),
+            );
+        }
+    }
+    if let Some(reg) = &input.registration_number {
+        if reg.chars().count() > MAX_REGISTRATION_NUMBER_CHARS {
+            errors.insert(
+                "registration_number".to_string(),
+                format!(
+                    "Registration number must be {MAX_REGISTRATION_NUMBER_CHARS} characters or fewer"
+                ),
+            );
+        }
+    }
+    if let Some(jurisdiction) = &input.jurisdiction {
+        if jurisdiction.chars().count() > MAX_JURISDICTION_CHARS {
+            errors.insert(
+                "jurisdiction".to_string(),
+                format!("Jurisdiction must be {MAX_JURISDICTION_CHARS} characters or fewer"),
+            );
+        }
+    }
+    if let Some(address) = &input.address {
+        if address.chars().count() > MAX_ADDRESS_CHARS {
+            errors.insert(
+                "address".to_string(),
+                format!("Address must be {MAX_ADDRESS_CHARS} characters or fewer"),
+            );
+        }
+    }
+    if let Some(website) = &input.website {
+        if let Err(BusinessProfileError::Validation(msg)) = validate_url("website", website) {
+            errors.insert("website".to_string(), msg);
+        }
+    }
+    if let Some(logo_url) = &input.logo_url {
+        if let Err(BusinessProfileError::Validation(msg)) = validate_url("logo_url", logo_url) {
+            errors.insert("logo_url".to_string(), msg);
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(BusinessProfileError::ValidationFields(errors))
     }
 }

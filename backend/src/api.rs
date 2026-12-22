@@ -871,10 +871,29 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // enforce the caller's role within the business.
     let business_access_routes = Router::new()
         .route("/api/business-access", get(business_access::get_access))
-        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses",
+            get(crate::business_succession::list_business_profiles)
+                .post(business_access::create_business),
+        )
         .route(
             "/api/businesses/{id}",
-            put(business_access::update_business),
+            get(crate::business_succession::get_business_profile)
+                .put(business_access::update_business)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/business-profiles",
+            get(crate::business_succession::list_business_profiles)
+                .post(crate::business_succession::create_business_profile),
+        )
+        .route(
+            "/api/business-profiles/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(crate::business_succession::update_business_profile)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
         )
         .route(
             "/api/businesses/{id}/collaborators",

@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub enum SuccessionAction {
     ViewBusiness,
     UpdateBusinessProfile,
+    ArchiveBusiness,
     ManageCollaborators,
     ManageAdmins,
     RegisterAsset,
@@ -94,7 +95,7 @@ impl AuthorizationPolicy {
             }
             ManageAdmins => Some(Permission::ManageAdmins),
             // High-impact lifecycle actions require the business Owner.
-            SubmitPlan | ActivatePlan | TriggerExecution | CancelPlan => None,
+            ArchiveBusiness | SubmitPlan | ActivatePlan | TriggerExecution | CancelPlan => None,
         }
     }
 
