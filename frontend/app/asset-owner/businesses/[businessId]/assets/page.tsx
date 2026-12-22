@@ -18,6 +18,7 @@ export default function BusinessAssetsPage() {
   const [value, setValue] = useState("");
   const [currency, setCurrency] = useState("USD");
   const [busy, setBusy] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   const refresh = useCallback(async () => {
@@ -32,14 +33,17 @@ export default function BusinessAssetsPage() {
     if (!signer || !name.trim()) return;
     setBusy(true); setError("");
     try {
-      await businessAssetsAPI.createBusinessAsset(businessId, {
+      const input = {
         name: name.trim(), category, description: description.trim(),
         declared_legal_owner: owner.trim() || null,
         ownership_share_bps: share ? Math.round(Number(share) * 100) : null,
         estimated_value: value || null, currency: value ? currency : null,
         ledger_type: "off_chain", network: null, contract_address: null,
         transfer_restrictions: [],
-      }, signer);
+      };
+      if (editingId) await businessAssetsAPI.updateBusinessAsset(editingId, input, signer);
+      else await businessAssetsAPI.createBusinessAsset(businessId, input, signer);
+      setEditingId(null);
       setName(""); setDescription(""); setOwner(""); setShare(""); setValue("");
       await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : "Unable to register asset"); }
@@ -64,8 +68,8 @@ export default function BusinessAssetsPage() {
       <label>Ownership percentage<input type="number" min="0" max="100" step="0.01" value={share} onChange={e=>setShare(e.target.value)} className="mt-1 block w-full rounded border bg-black/20 p-2" /></label>
       <label>Estimated value<input type="number" min="0" step="0.01" value={value} onChange={e=>setValue(e.target.value)} className="mt-1 block w-full rounded border bg-black/20 p-2" /></label>
       <label>Currency<input maxLength={3} value={currency} onChange={e=>setCurrency(e.target.value.toUpperCase())} className="mt-1 block w-full rounded border bg-black/20 p-2" /></label>
-      <button disabled={!signer || busy} className="rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-black disabled:opacity-50 md:col-span-2">{busy ? "Saving…" : "Register asset"}</button>
+      <div className="flex gap-3 md:col-span-2"><button disabled={!signer || busy} className="rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-black disabled:opacity-50">{busy ? "Saving…" : editingId ? "Save changes" : "Register asset"}</button>{editingId && <button type="button" onClick={()=>{setEditingId(null);setName("");setDescription("");setOwner("");setShare("");setValue("");}} className="rounded-lg border px-4 py-2">Cancel edit</button>}</div>
     </form>
-    <section aria-labelledby="asset-list-heading"><h2 id="asset-list-heading" className="mb-3 text-xl font-semibold">Registered assets</h2>{assets.length === 0 ? <p className="text-white/60">No assets registered yet.</p> : <ul className="space-y-3">{assets.map(asset=><li key={asset.id} className="flex items-center justify-between rounded-xl border border-white/10 p-4"><div><h3 className="font-medium">{asset.name}</h3><p className="text-sm text-white/60">{asset.category} · {asset.estimated_value ? `${asset.estimated_value} ${asset.currency}` : "Value not provided"}</p></div><button onClick={()=>void archive(asset.id)} disabled={!asset.can_remove} className="rounded border border-white/20 px-3 py-2 text-sm disabled:opacity-40">Archive</button></li>)}</ul>}</section>
+    <section aria-labelledby="asset-list-heading"><h2 id="asset-list-heading" className="mb-3 text-xl font-semibold">Registered assets</h2>{assets.length === 0 ? <p className="text-white/60">No assets registered yet.</p> : <ul className="space-y-3">{assets.map(asset=><li key={asset.id} className="flex items-center justify-between rounded-xl border border-white/10 p-4"><div><h3 className="font-medium">{asset.name}</h3><p className="text-sm text-white/60">{asset.category} · {asset.estimated_value ? `${asset.estimated_value} ${asset.currency}` : "Value not provided"}</p></div><div className="flex gap-2"><button disabled={!asset.can_remove} onClick={()=>{setEditingId(asset.id);setName(asset.name);setCategory(asset.category);setDescription(asset.description);setOwner(asset.declared_legal_owner??"");setShare(asset.ownership_share_bps===null?"":String(asset.ownership_share_bps/100));setValue(asset.estimated_value??"");setCurrency(asset.currency??"USD");window.scrollTo({top:0,behavior:"smooth"});}} className="rounded border border-white/20 px-3 py-2 text-sm disabled:opacity-40">Edit</button><button onClick={()=>void archive(asset.id)} disabled={!asset.can_remove} className="rounded border border-white/20 px-3 py-2 text-sm disabled:opacity-40">Archive</button></div></li>)}</ul>}</section>
   </main>;
 }

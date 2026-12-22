@@ -123,6 +123,14 @@ export class BusinessAssetsAPI {
     );
   }
 
+  async updateBusinessAsset(assetId: string, input: Parameters<BusinessAssetsAPI["createBusinessAsset"]>[1], signer: AssetSigner): Promise<BusinessAsset> {
+    const response = await this.client.put<ApiResponse<BusinessAsset>>(
+      `/api/business-assets/${encodeURIComponent(assetId)}`, input, await this.signedConfig(signer),
+    );
+    if (!response.data) throw new ApiError("The server returned no asset data.");
+    return response.data;
+  }
+
   async downloadDocument(
     assetId: string,
     documentId: string,
