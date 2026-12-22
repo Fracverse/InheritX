@@ -159,6 +159,7 @@ async fn announcement_crud_round_trip_with_pool(db_pool: sqlx::PgPool) {
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
     let app = create_router(state);
     let token = admin_token();
@@ -356,6 +357,7 @@ async fn scheduled_announcements_are_hidden_from_the_public_view_with_pool(db_po
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     });
     let app = create_router(state);
     let token = admin_token();

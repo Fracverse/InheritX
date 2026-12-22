@@ -94,6 +94,8 @@ pub struct AppState {
     /// (Issue #1136).
     pub announcement_tx: tokio::sync::broadcast::Sender<crate::ws::AnnouncementEvent>,
     pub stellar_submit: StellarSubmitClient,
+    /// Client bound to the deployed lending contract, when configured (issue #1270).
+    pub lending: Option<Arc<crate::lending::LendingClient>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -605,6 +607,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/kyc/{user_id}", get(admin_ops::get_kyc_status))
         .route("/api/admin/kyc/approve", post(admin_ops::approve_kyc))
         .route("/api/admin/kyc/reject", post(admin_ops::reject_kyc))
+        // Business ownership verification review workflow (BE-BS-04)
+        .route(
+            "/api/admin/business-verifications",
+            get(crate::business_succession::list_business_verifications_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}",
+            get(crate::business_succession::get_business_verification_by_id),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}/review",
+            post(crate::business_succession::review_business_verification),
+        )
         .route(
             "/api/admin/insurance-fund",
             get(admin_ops::get_insurance_fund_dashboard),
@@ -722,6 +737,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
         .layer(from_fn(optional_auth_middleware));
 
+    let business_document_routes = Router::new()
+        .route(
+            "/api/business-documents/upload",
+            post(kyc_documents::upload_business_document),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            kyc_documents::MAX_KYC_UPLOAD_BYTES * 2 + 1024,
+        ))
+        .layer(from_fn(signature_auth_middleware));
+
     // Loan lifecycle: admin JWT or wallet signature.
     let loan_lifecycle_routes = Router::new()
         .route(
@@ -737,6 +762,13 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(crate::loan_lifecycle::liquidate_and_settle),
         )
         .route_layer(from_fn(jwt_or_signature_auth_middleware));
+
+    // Lending writes require a wallet (JWT subject or X-Signature) that owns
+    // the depositor supplied in the signed contract invocation (issue #1270).
+    let lending_write_routes = Router::new()
+        .route("/api/lending/deposit", post(crate::lending::deposit))
+        .route("/api/lending/withdraw", post(crate::lending::withdraw))
+        .route_layer(from_fn(jwt_any_or_signature_auth_middleware));
 
     // Emergency access routes: require signature authentication (owner/guardian).
     let emergency_routes = Router::new()
@@ -774,6 +806,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/anchor/payout-status", get(get_anchor_payouts))
         .route("/api/anchor/fees", get(get_anchor_fees))
         .route("/api/lending/current-rate", get(get_current_lending_rate))
+        .route(
+            "/api/lending/pool-state",
+            get(crate::lending::get_pool_state),
+        )
+        .route(
+            "/api/lending/shares/{address}",
+            get(crate::lending::get_user_shares),
+        )
         .route("/api/kyc/webhook", post(kyc_webhook_handler))
         .route("/api/kyc/status", get(get_kyc_status))
         .route("/api/kyc/submit", post(submit_kyc))
@@ -831,7 +871,30 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // enforce the caller's role within the business.
     let business_access_routes = Router::new()
         .route("/api/business-access", get(business_access::get_access))
-        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses",
+            get(crate::business_succession::list_business_profiles)
+                .post(business_access::create_business),
+        )
+        .route(
+            "/api/businesses/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(business_access::update_business)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/business-profiles",
+            get(crate::business_succession::list_business_profiles)
+                .post(crate::business_succession::create_business_profile),
+        )
+        .route(
+            "/api/business-profiles/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(crate::business_succession::update_business_profile)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
         .route(
             "/api/businesses/{id}/collaborators",
             post(business_access::invite_collaborator),
@@ -847,6 +910,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/businesses/{id}/collaborators/{collaborator_id}",
             delete(business_access::revoke_collaborator),
+        )
+        .route(
+            "/api/businesses/{id}/verification",
+            get(crate::business_succession::get_business_verification_status),
+        )
+        .route(
+            "/api/businesses/{id}/verification/submit",
+            post(crate::business_succession::submit_business_verification),
         )
         .route_layer(from_fn(signature_auth_middleware));
 
@@ -879,10 +950,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_document_routes)
         .merge(business_asset_routes)
         .merge(admin_routes)
         .merge(ai_routes)
         .merge(loan_lifecycle_routes)
+        .merge(lending_write_routes)
         .merge(emergency_routes)
         .merge(plan_ops_routes)
         .merge(will_private_routes)

@@ -44,6 +44,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -84,6 +85,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -123,6 +125,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -160,6 +163,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -220,6 +224,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -299,6 +304,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 
@@ -363,6 +369,7 @@ describe("InactivityTimerCard", () => {
       closeModal: vi.fn(),
       isModalOpen: false,
       supportedWallets: [],
+      signMessage: vi.fn(),
       networkPassphrase: "Test SDF Network ; September 2015",
     });
 

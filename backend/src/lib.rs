@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod business_access;
 pub mod business_assets;
+pub mod business_succession;
 pub mod cache;
 pub mod compliance;
 pub mod config;
@@ -15,6 +16,7 @@ pub mod inactivity_watchdog;
 pub mod kyc_documents;
 pub mod kyc_expiry;
 pub mod kyc_webhook;
+pub mod lending;
 pub mod loan_lifecycle;
 #[cfg(feature = "metrics")]
 pub mod metrics;

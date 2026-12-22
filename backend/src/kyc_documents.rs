@@ -6,7 +6,7 @@
 //! both the file write and the metadata insert succeed; on failure the partial
 //! file is removed and an explicit error is returned.
 
-use crate::api::AppState;
+use crate::api::{decode_guardian_public_key, AppState};
 use crate::auth::UserContext;
 use axum::{
     extract::{Extension, Multipart, Path, State},
@@ -14,7 +14,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -25,7 +26,8 @@ use uuid::Uuid;
 /// route-level `DefaultBodyLimit`.
 pub const MAX_KYC_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
-pub const KYC_DOCUMENT_TYPES: [&str; 3] = ["id", "address_proof", "selfie"];
+pub const KYC_DOCUMENT_TYPES: [&str; 4] =
+    ["id", "address_proof", "selfie", "business_registration"];
 
 pub const KYC_CONTENT_TYPES: [&str; 3] = ["image/jpeg", "image/png", "application/pdf"];
 
@@ -44,6 +46,73 @@ pub struct KycDocumentRecord {
 pub struct KycDocumentResponse {
     pub document_id: String,
     pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BusinessDocumentUploadRequest {
+    pub filename: String,
+    pub content_type: String,
+    pub content_base64: String,
+}
+
+/// POST /api/business-documents/upload — wallet-signed JSON keeps the upload
+/// authenticated while allowing the request body to be covered by the normal
+/// signature middleware.
+pub async fn upload_business_document(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Json(payload): Json<BusinessDocumentUploadRequest>,
+) -> Response {
+    let owner_address = match decode_guardian_public_key(&ctx.user_id) {
+        Ok((_, address)) => address,
+        Err(_) => return error(StatusCode::UNAUTHORIZED, "Invalid wallet identity"),
+    };
+    let Some(extension) = extension_for_content_type(&payload.content_type) else {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Upload a JPEG, PNG or PDF",
+        );
+    };
+    let bytes = match STANDARD.decode(&payload.content_base64) {
+        Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_KYC_UPLOAD_BYTES => bytes,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid document or document exceeds 10 MiB",
+            )
+        }
+    };
+    let filename = sanitize_filename(&payload.filename);
+    let id = Uuid::new_v4();
+    let stored_path = match persist_bytes(&storage_dir(), id, extension, &bytes).await {
+        Ok(path) => path,
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to store document",
+            )
+        }
+    };
+    let saved = sqlx::query(
+        "INSERT INTO kyc_documents (id, owner_address, document_type, filename, content_type, size_bytes, storage_path) VALUES ($1,$2,'business_registration',$3,$4,$5,$6)",
+    ).bind(id).bind(&owner_address).bind(&filename).bind(&payload.content_type).bind(bytes.len() as i64)
+     .bind(stored_path.to_string_lossy().to_string()).execute(&state.db_pool).await;
+    if let Err(err) = saved {
+        tracing::error!(error = %err, "Failed to store business document metadata");
+        let _ = tokio::fs::remove_file(stored_path).await;
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to save document metadata",
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(KycDocumentResponse {
+            document_id: id.to_string(),
+            url: format!("/api/kyc/documents/{id}"),
+        }),
+    )
+        .into_response()
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -194,16 +263,15 @@ pub async fn upload_kyc_document(
         }
     }
 
-    let document_type = match document_type {
-        Some(value) if KYC_DOCUMENT_TYPES.contains(&value.as_str()) => value,
-        Some(_) => {
-            return error(
+    let document_type =
+        match document_type {
+            Some(value) if KYC_DOCUMENT_TYPES.contains(&value.as_str()) => value,
+            Some(_) => return error(
                 StatusCode::BAD_REQUEST,
-                "document_type must be one of: id, address_proof, selfie",
-            )
-        }
-        None => return error(StatusCode::BAD_REQUEST, "document_type is required"),
-    };
+                "document_type must be one of: id, address_proof, selfie, business_registration",
+            ),
+            None => return error(StatusCode::BAD_REQUEST, "document_type is required"),
+        };
 
     let (filename, bytes) = match (filename, bytes) {
         (Some(filename), Some(bytes)) => (sanitize_filename(&filename), bytes),
@@ -301,6 +369,7 @@ pub async fn upload_kyc_document(
 pub async fn get_kyc_document(
     State(state): State<Arc<AppState>>,
     Path(document_id): Path<Uuid>,
+    ctx: Option<Extension<UserContext>>,
 ) -> Response {
     let record = sqlx::query_as::<_, KycDocumentRecord>(
         "SELECT id, owner_address, document_type, filename, content_type, size_bytes, storage_path \
@@ -318,6 +387,24 @@ pub async fn get_kyc_document(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to load document");
         }
     };
+
+    if record.document_type == "business_registration" {
+        let Some(Extension(ctx)) = ctx else {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "Wallet authentication is required",
+            );
+        };
+        let Ok((_, caller)) = decode_guardian_public_key(&ctx.user_id) else {
+            return error(StatusCode::UNAUTHORIZED, "Invalid wallet identity");
+        };
+        if caller != record.owner_address {
+            return error(
+                StatusCode::FORBIDDEN,
+                "You do not have access to this document",
+            );
+        }
+    }
 
     let bytes = match tokio::fs::read(&record.storage_path).await {
         Ok(bytes) => bytes,

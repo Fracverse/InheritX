@@ -78,7 +78,7 @@ export class KycAPI {
    */
   async uploadDocument(
     file: File,
-    documentType: "id" | "address_proof" | "selfie"
+    documentType: "id" | "address_proof" | "selfie" | "business_registration"
   ): Promise<{ document_id: string; url: string }> {
     const formData = new FormData();
     formData.append("file", file);

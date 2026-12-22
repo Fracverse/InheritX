@@ -42,6 +42,7 @@ fn test_state(secret: Option<&str>) -> std::sync::Arc<inheritx_backend::AppState
             "https://horizon-testnet.stellar.org".to_string(),
         ),
         read_pool: None,
+        lending: None,
     })
 }
 #[tokio::test]
