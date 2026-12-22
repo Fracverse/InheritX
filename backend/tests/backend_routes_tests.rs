@@ -256,6 +256,11 @@ async fn business_successor_and_invitation_routes_require_wallet_auth() {
             format!("/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}/invitations"),
         ),
         ("POST", "/api/succession-invitations/respond".to_string()),
+        ("GET", "/api/succession-invitations".to_string()),
+        (
+            "GET",
+            "/api/succession-invitations/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        ),
     ] {
         let response = status(app.clone(), request(method, &uri, None, None)).await;
         assert_eq!(response, StatusCode::UNAUTHORIZED, "{method} {uri} must be registered");

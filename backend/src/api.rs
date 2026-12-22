@@ -590,6 +590,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(list_successor_invitations).delete(revoke_successor_invitation),
         )
         .route("/api/succession-invitations/respond", post(respond_to_successor_invitation))
+        .route("/api/succession-invitations", get(list_recipient_invitations))
+        .route("/api/succession-invitations/{token}", get(get_recipient_invitation))
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
         .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))
@@ -1718,6 +1720,72 @@ async fn respond_to_successor_invitation(
         || tx.commit().await.is_err()
     { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
     Json(serde_json::json!({"status": next})).into_response()
+}
+
+async fn list_recipient_invitations(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    match sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
+            'id', i.id, 'status', CASE WHEN i.status = 'pending' AND i.expires_at <= now() THEN 'expired' ELSE i.status END,\
+            'expires_at', i.expires_at, 'created_at', i.created_at, 'business', b.name,\
+            'owner_wallet', p.owner_wallet, 'successor_name', s.name, 'allocation_bps', s.allocation_bps,\
+            'assets', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'category', a.category) ORDER BY a.name)\
+                FROM jsonb_array_elements_text(COALESCE(p.configuration->'assets', '[]'::jsonb)) AS configured(asset_id)\
+                JOIN business_assets a ON a.id::text = configured.asset_id AND a.business_id = p.business_id), '[]'::jsonb)\
+        ) ORDER BY i.expires_at, i.created_at), '[]'::jsonb)\
+         FROM business_succession_invitations i\
+         JOIN business_succession_successors s ON s.id = i.successor_id\
+         JOIN business_succession_plans p ON p.id = s.plan_id\
+         JOIN businesses b ON b.id = p.business_id\
+         WHERE s.wallet_address = $1 AND s.status <> 'removed' AND i.status = 'pending' AND i.expires_at > now()",
+    )
+    .bind(wallet)
+    .fetch_one(&state.db_pool)
+    .await
+    {
+        Ok(invitations) => Json(invitations).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_recipient_invitation(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Response {
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    match sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT jsonb_build_object(\
+            'id', i.id, 'status', CASE WHEN i.status = 'pending' AND i.expires_at <= now() THEN 'expired' ELSE i.status END,\
+            'expires_at', i.expires_at, 'responded_at', i.responded_at, 'business', b.name,\
+            'owner_wallet', p.owner_wallet, 'successor_name', s.name, 'successor_email', s.email,\
+            'allocation_bps', s.allocation_bps, 'condition', p.configuration->'condition',\
+            'assets', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'category', a.category) ORDER BY a.name)\
+                FROM jsonb_array_elements_text(COALESCE(p.configuration->'assets', '[]'::jsonb)) AS configured(asset_id)\
+                JOIN business_assets a ON a.id::text = configured.asset_id AND a.business_id = p.business_id), '[]'::jsonb)\
+        )\
+         FROM business_succession_invitations i\
+         JOIN business_succession_successors s ON s.id = i.successor_id\
+         JOIN business_succession_plans p ON p.id = s.plan_id\
+         JOIN businesses b ON b.id = p.business_id\
+         WHERE i.token_hash = $1",
+    )
+    .bind(token_hash)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(Some(invitation)) => Json(invitation).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn create_business_succession_plan(

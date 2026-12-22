@@ -89,6 +89,9 @@ pub async fn send_successor_invitation(
     let base_url =
         std::env::var("API_BASE_URL").unwrap_or_else(|_| "http://localhost:3001".to_string());
     let endpoint = format!("{base_url}/api/succession-invitations/respond");
+    let frontend_url =
+        std::env::var("FRONTEND_BASE_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let invitation_url = format!("{frontend_url}/asset-owner/succession-invitations#token={token}");
     let from =
         std::env::var("SENDGRID_FROM_EMAIL").unwrap_or_else(|_| "noreply@inheritx.app".to_string());
     let client = reqwest::Client::new();
@@ -102,7 +105,7 @@ pub async fn send_successor_invitation(
             }],
             "from": {"email": from},
             "content": [{"type": "text/plain", "value": format!(
-                "Hello {successor_name}, you have been invited to respond to business succession plan {plan_id}. Sign in with the wallet linked to this invitation and POST to {endpoint} with {{\"token\":\"{token}\",\"action\":\"accept\"}}. Use action decline to decline. This invitation expires in seven days."
+                "Hello {successor_name}, you have been invited to respond to business succession plan {plan_id}. Sign in with the wallet linked to this invitation, then review the business, owner, assets, and expiry at {invitation_url}. The page submits your explicit accept or decline decision to {endpoint}. This invitation expires in seven days."
             )}]
         }))
         .send()
