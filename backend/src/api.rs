@@ -835,9 +835,23 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route_layer(from_fn(signature_auth_middleware));
 
+    // Business asset details. Wallet signature only; handlers enforce the
+    // caller's role within the business that holds the asset.
+    let business_asset_routes = Router::new()
+        .route(
+            "/api/business-assets/{id}",
+            get(business_assets::get_asset).delete(business_assets::remove_asset),
+        )
+        .route(
+            "/api/business-assets/{id}/documents/{document_id}/download",
+            get(business_assets::download_document),
+        )
+        .route_layer(from_fn(signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_asset_routes)
         .merge(admin_routes)
         .merge(ai_routes)
         .merge(loan_lifecycle_routes)

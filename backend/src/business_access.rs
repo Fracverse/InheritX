@@ -277,7 +277,7 @@ fn not_found(message: &'static str) -> AccessError {
 
 /// Canonical `G…` wallet of the signer. The signature middleware passes the
 /// `X-Public-Key` header through verbatim, and its hex has several spellings.
-fn caller_wallet(ctx: &UserContext) -> Result<String, AccessError> {
+pub(crate) fn caller_wallet(ctx: &UserContext) -> Result<String, AccessError> {
     decode_guardian_public_key(&ctx.user_id)
         .map(|(_, wallet)| wallet)
         .map_err(|_| AccessError::Rejected(StatusCode::UNAUTHORIZED, "Invalid wallet identity"))
