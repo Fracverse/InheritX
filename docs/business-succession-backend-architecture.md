@@ -130,7 +130,7 @@ erDiagram
 
 ### Entity Inventory
 
-- **`businesses`**: Business identity, registration metadata, verification `status` (`draft | pending | verified | rejected`).
+- **`businesses`** *(BE-BS-02)*: Business identity, `owner_account`, `name`, `description`, `industry`, `registration_number`, `jurisdiction`, `country`, `address`, `website`, `logo_url`, `registration_documents`, verification `status` (`draft | pending | verified | rejected`), `created_at`, `updated_at`, and soft-delete `deleted_at`. Protected by partial unique indexes on `(lower(trim(jurisdiction)), lower(trim(registration_number)))` where `deleted_at IS NULL` and indexed for active owner and verification status queries. Managed via `business_succession::profiles::BusinessProfileRepository`.
 - **`business_collaborators`**: Multi-tenant membership mapping `(business_id, wallet_address)` to `role` and `status` (`pending | active | revoked`).
 - **`business_access_events`**: Append-only audit trail of collaborator invitations, role changes, and revocations.
 - **`business_assets` / `business_asset_documents` / `business_asset_plans`**: On-chain and off-chain asset records, supporting evidence blobs, soft-delete (`removed_at`), and plan assignments.

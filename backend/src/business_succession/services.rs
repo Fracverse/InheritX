@@ -77,9 +77,13 @@ impl BusinessProfileService {
         Self { pool }
     }
 
+    pub fn repository(&self) -> crate::business_succession::profiles::BusinessProfileRepository {
+        crate::business_succession::profiles::BusinessProfileRepository::new(self.pool.clone())
+    }
+
     pub async fn fetch_summary(&self, business_id: Uuid) -> Result<(String, String), ServiceError> {
         let row = sqlx::query_as::<_, (String, String)>(
-            "SELECT name, status FROM businesses WHERE id = $1",
+            "SELECT name, status FROM businesses WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(business_id)
         .fetch_optional(&self.pool)

@@ -12,6 +12,7 @@
 pub mod authz;
 pub mod domain;
 pub mod events;
+pub mod profiles;
 pub mod services;
 pub mod soroban;
 
@@ -37,6 +38,11 @@ pub use domain::{
     PlanWithTransitions, SuccessorAllocation, SuccessorRecord, TriggerCondition,
 };
 pub use events::{DomainEvent, DomainEventType, OutboxStatus, RetryPolicy};
+pub use profiles::{
+    normalize_registration_key, validate_create_profile, validate_update_profile, BusinessProfile,
+    BusinessProfileError, BusinessProfileRepository, CreateBusinessProfileInput,
+    UpdateBusinessProfileInput,
+};
 pub use soroban::{
     derive_idempotency_key, ResponsibilityOwner, SorobanBoundaryError, SorobanInvocationReceipt,
     SorobanInvocationRequest, SorobanOperation, StellarSorobanAdapter, SuccessionTransactionRecord,
