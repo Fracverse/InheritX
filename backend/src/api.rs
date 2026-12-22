@@ -620,6 +620,19 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/kyc/{user_id}", get(admin_ops::get_kyc_status))
         .route("/api/admin/kyc/approve", post(admin_ops::approve_kyc))
         .route("/api/admin/kyc/reject", post(admin_ops::reject_kyc))
+        // Business ownership verification review workflow (BE-BS-04)
+        .route(
+            "/api/admin/business-verifications",
+            get(crate::business_succession::list_business_verifications_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}",
+            get(crate::business_succession::get_business_verification_by_id),
+        )
+        .route(
+            "/api/admin/business-verifications/{id}/review",
+            post(crate::business_succession::review_business_verification),
+        )
         .route(
             "/api/admin/insurance-fund",
             get(admin_ops::get_insurance_fund_dashboard),
@@ -910,6 +923,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/businesses/{id}/collaborators/{collaborator_id}",
             delete(business_access::revoke_collaborator),
+        )
+        .route(
+            "/api/businesses/{id}/verification",
+            get(crate::business_succession::get_business_verification_status),
+        )
+        .route(
+            "/api/businesses/{id}/verification/submit",
+            post(crate::business_succession::submit_business_verification),
         )
         .route_layer(from_fn(signature_auth_middleware));
 

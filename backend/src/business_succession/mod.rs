@@ -15,6 +15,7 @@ pub mod events;
 pub mod profiles;
 pub mod services;
 pub mod soroban;
+pub mod verification;
 
 use crate::api::AppState;
 use crate::auth::UserContext;
@@ -54,6 +55,15 @@ pub use soroban::{
     derive_idempotency_key, ResponsibilityOwner, SorobanBoundaryError, SorobanInvocationReceipt,
     SorobanInvocationRequest, SorobanOperation, StellarSorobanAdapter, SuccessionTransactionRecord,
     TxLifecycleStatus,
+};
+pub use verification::{
+    get_business_verification_by_id, get_business_verification_status,
+    list_business_verifications_for_review, require_authorized_reviewer,
+    review_business_verification, submit_business_verification, validate_review_decision,
+    validate_submission, BusinessVerificationDetails, BusinessVerificationRecord,
+    BusinessVerificationService, EvidenceInput, EvidenceType, ReviewDecisionAction,
+    ReviewDecisionRequest, SubmitVerificationRequest, VerificationError,
+    VerificationEvidenceRecord, VerificationHistoryEntry, VerificationStatus,
 };
 
 #[derive(Debug, Deserialize)]
