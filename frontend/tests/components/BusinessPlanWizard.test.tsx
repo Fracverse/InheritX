@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { businessAsset } from "../mocks/businessWallet";
 
 const signMessage = vi.fn(async () => "ab".repeat(64));
 vi.mock("@/context/WalletContext", () => ({
@@ -21,7 +22,7 @@ describe("BusinessPlanWizardPage", () => {
         status: 200,
         json: async () => ({
           businesses: [{ id: "business-1", name: "Acme Ltd" }],
-          assets: [],
+          data: [businessAsset()],
         }),
       })),
     );
@@ -66,8 +67,12 @@ describe("BusinessPlanWizardPage", () => {
             ok: true,
             status: 200,
             json: async () => ({
-              assets: [
-                { id: "asset-1", name: "Warehouse shares", quantity: 3 },
+              data: [
+                businessAsset({
+                  name: "Warehouse shares",
+                  ownership_share_bps: null,
+                  quantity: "3.0000000",
+                }),
               ],
             }),
           };
@@ -89,7 +94,7 @@ describe("BusinessPlanWizardPage", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() =>
-      expect(screen.getByText("Warehouse shares · 3 available")).toBeTruthy(),
+      expect(screen.getByText(/3 units/)).toBeTruthy(),
     );
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -98,6 +103,9 @@ describe("BusinessPlanWizardPage", () => {
     });
     fireEvent.change(screen.getByLabelText("Successor 1 email"), {
       target: { value: "ari@example.test" },
+    });
+    fireEvent.change(screen.getByLabelText("Successor 1 relationship"), {
+      target: { value: "Partner" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.change(
@@ -125,8 +133,12 @@ describe("BusinessPlanWizardPage", () => {
             ok: true,
             status: 200,
             json: async () => ({
-              assets: [
-                { id: "asset-1", name: "Warehouse shares", quantity: 3 },
+              data: [
+                businessAsset({
+                  name: "Warehouse shares",
+                  ownership_share_bps: null,
+                  quantity: "3.0000000",
+                }),
               ],
             }),
           };
@@ -148,7 +160,7 @@ describe("BusinessPlanWizardPage", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() =>
-      expect(screen.getByText("Warehouse shares · 3 available")).toBeTruthy(),
+      expect(screen.getByText(/3 units/)).toBeTruthy(),
     );
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -157,6 +169,9 @@ describe("BusinessPlanWizardPage", () => {
     });
     fireEvent.change(screen.getByLabelText("Successor 1 email"), {
       target: { value: "ari@example.test" },
+    });
+    fireEvent.change(screen.getByLabelText("Successor 1 relationship"), {
+      target: { value: "Partner" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
