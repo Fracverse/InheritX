@@ -41,7 +41,10 @@ use crate::stellar_submit::{StellarSubmitClient, StellarSubmitError};
 use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
-use crate::{admin_ops, ai_optimization, business_access, kyc_documents, plan_ops, will_documents};
+use crate::{
+    admin_ops, ai_optimization, business_access, kyc_documents, plan_documents, plan_ops,
+    will_documents,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanBeneficiary {
@@ -667,6 +670,29 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(will_documents::verify_document_by_content),
         );
 
+    // Succession-plan document centre. Handlers enforce per-document access.
+    let plan_document_routes = Router::new()
+        .route(
+            "/api/plans/{id}/documents",
+            get(plan_documents::list_documents).post(plan_documents::create_document),
+        )
+        .route(
+            "/api/plans/{id}/documents/{document_id}/versions",
+            post(plan_documents::create_version),
+        )
+        .route(
+            "/api/plans/{id}/documents/{document_id}/access",
+            put(plan_documents::update_access),
+        )
+        .route(
+            "/api/plans/{id}/documents/{document_id}/versions/{version}/download",
+            get(plan_documents::download_version),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            plan_documents::MAX_UPLOAD_BODY_BYTES,
+        ))
+        .route_layer(from_fn(jwt_any_or_signature_auth_middleware));
+
     // KYC evidence upload persists a real file and metadata (Issue #1274).
     // Authentication is optional so legacy anonymous uploads still resolve, but
     // the caller identity is persisted as ownership when credentials are sent.
@@ -820,6 +846,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .merge(will_private_routes)
         .merge(will_public_routes)
         .merge(kyc_upload_routes)
+        .merge(plan_document_routes)
         .merge(public_routes)
         .layer(axum::middleware::from_fn(
             strict_origin_and_user_agent_middleware,

@@ -19,6 +19,7 @@ pub mod loan_lifecycle;
 pub mod metrics;
 pub mod middleware;
 pub mod password;
+pub mod plan_documents;
 pub mod plan_ops;
 
 #[cfg(feature = "pdf")]
