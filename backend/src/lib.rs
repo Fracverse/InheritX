@@ -3,6 +3,7 @@ pub mod ai_optimization;
 pub mod api;
 pub mod auth;
 pub mod business_access;
+pub mod business_assets;
 pub mod cache;
 pub mod compliance;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod loan_lifecycle;
 pub mod metrics;
 pub mod middleware;
 pub mod password;
+pub mod plan_documents;
 pub mod plan_ops;
 
 #[cfg(feature = "pdf")]

@@ -123,7 +123,7 @@ fn storage_dir() -> String {
     std::env::var("KYC_STORAGE_DIR").unwrap_or_else(|_| "./kyc_uploads".to_string())
 }
 
-fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
+pub(crate) fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
     match content_type {
         "image/jpeg" => Some("jpg"),
         "image/png" => Some("png"),
@@ -134,7 +134,7 @@ fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
 
 /// Derive a content type from a client-supplied file name when the multipart
 /// part omits `Content-Type`.
-fn content_type_from_filename(filename: &str) -> Option<&'static str> {
+pub(crate) fn content_type_from_filename(filename: &str) -> Option<&'static str> {
     let lower = filename.to_lowercase();
     if lower.ends_with(".pdf") {
         Some("application/pdf")
@@ -147,7 +147,7 @@ fn content_type_from_filename(filename: &str) -> Option<&'static str> {
     }
 }
 
-fn sanitize_filename(filename: &str) -> String {
+pub(crate) fn sanitize_filename(filename: &str) -> String {
     let base = filename
         .rsplit(['/', '\\'])
         .next()
@@ -172,7 +172,7 @@ fn sanitize_filename(filename: &str) -> String {
 
 /// Persists the upload bytes. Flushing before returning ensures a storage
 /// failure is reported instead of a fabricated success.
-async fn persist_bytes(
+pub(crate) async fn persist_bytes(
     storage_dir: &str,
     id: Uuid,
     extension: &str,
