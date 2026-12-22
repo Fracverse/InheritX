@@ -441,13 +441,31 @@ export const lendingHandlers = [
   ),
 
   http.post("/api/lending/deposit", async ({ request }) => {
-    const body = (await request.json()) as { amount: string };
-    return HttpResponse.json({ tx_hash: "mock_tx_deposit_" + body.amount });
+    const body = (await request.json()) as { amount: string; signed_transaction?: string };
+    // The backend only relays transactions the wallet has signed.
+    if (!body.signed_transaction) {
+      return HttpResponse.json({ error: "signed_transaction is required" }, { status: 400 });
+    }
+    return HttpResponse.json({
+      tx_hash: "mock_tx_deposit_" + body.amount,
+      amount: body.amount,
+      shares: body.amount,
+      status: "COMPLETED",
+    });
   }),
 
   http.post("/api/lending/withdraw", async ({ request }) => {
-    const body = (await request.json()) as { shares: string };
-    return HttpResponse.json({ tx_hash: "mock_tx_withdraw_" + body.shares });
+    const body = (await request.json()) as { shares: string; signed_transaction?: string };
+    // The backend only relays transactions the wallet has signed.
+    if (!body.signed_transaction) {
+      return HttpResponse.json({ error: "signed_transaction is required" }, { status: 400 });
+    }
+    return HttpResponse.json({
+      tx_hash: "mock_tx_withdraw_" + body.shares,
+      amount: body.shares,
+      shares: body.shares,
+      status: "COMPLETED",
+    });
   }),
 ];
 
