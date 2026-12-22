@@ -21,9 +21,7 @@ use crate::api::AppState;
 use crate::auth::UserContext;
 use crate::business_access::{caller_wallet, Role};
 use crate::business_succession::authz::{authorize_business_action, AuthzError, SuccessionAction};
-use crate::business_succession::domain::{
-    ApprovalDecision, ApproverRole, SuccessionPlanStatus,
-};
+use crate::business_succession::domain::{ApprovalDecision, ApproverRole, SuccessionPlanStatus};
 use crate::business_succession::profiles::DEFAULT_PAGE_SIZE;
 use crate::business_succession::services::{BusinessSuccessionService, ServiceError};
 use axum::extract::{Extension, Path, Query, State};
