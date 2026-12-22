@@ -104,6 +104,14 @@ pub struct PlanQuery {
     pub beneficiary: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuccessionPlanListQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub owner: Option<String>,
+}
+
 /// Query filters accepted by `GET /api/analytics/plan-statistics`. All
 /// filters are optional and apply to every metric in the response, including
 /// the locked-value-by-asset breakdown.
@@ -570,7 +578,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/businesses/{business_id}/succession-plans",
-            post(create_business_succession_plan),
+            get(list_business_succession_plans).post(create_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}",
+            get(get_business_succession_plan).put(update_business_succession_plan),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
@@ -1245,6 +1257,306 @@ async fn delete_business_succession_draft(
     }
 }
 
+async fn list_business_succession_plans(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Query(query): Query<SuccessionPlanListQuery>,
+) -> Response {
+    if authorize_business_draft_owner(
+        &state,
+        business_id,
+        &caller_wallet_for(ctx).unwrap_or_default(),
+    )
+    .await
+    .is_err()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let page = query.page.unwrap_or(1).max(1);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1).saturating_mul(limit);
+    let owner = query.owner.as_deref();
+    match crate::succession_plans::SuccessionPlanRepository::list_filtered(
+        &state.db_pool,
+        business_id,
+        query.status.as_deref(),
+        owner,
+        limit,
+        offset,
+    )
+    .await
+    {
+        Ok((plans, total)) => Json(serde_json::json!({
+            "status": "ok",
+            "data": plans,
+            "pagination": {
+                "page": page,
+                "limit": limit,
+                "total": total,
+                "total_pages": ((total + limit - 1) / limit).max(1)
+            }
+        }))
+        .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn caller_wallet_for(ctx: UserContext) -> Result<String, ()> {
+    business_access::caller_wallet(&ctx).map_err(|_| ())
+}
+
+async fn get_business_succession_plan(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if authorize_business_draft_owner(&state, business_id, &wallet)
+        .await
+        .is_err()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(plan) =
+        crate::succession_plans::SuccessionPlanRepository::get(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if plan.business_id != business_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let successors =
+        crate::succession_plans::SuccessionPlanRepository::list_successors(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .unwrap_or_default();
+    let approvals =
+        crate::succession_plans::SuccessionPlanRepository::list_approvals(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .unwrap_or_default();
+    let allocations = crate::succession_plans::SuccessionPlanRepository::list_allocations(
+        &state.db_pool,
+        plan_id,
+    )
+    .await
+    .ok()
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "status": "ok",
+        "data": {
+            "plan": plan,
+            "successors": successors,
+            "approvals": approvals,
+            "allocations": allocations
+        }
+    }))
+    .into_response()
+}
+
+async fn update_business_succession_plan(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if authorize_business_draft_owner(&state, business_id, &wallet)
+        .await
+        .is_err()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(existing) =
+        crate::succession_plans::SuccessionPlanRepository::get(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if existing.business_id != business_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if matches!(
+        existing.status.as_str(),
+        "active" | "paused" | "triggered" | "claimable" | "completed"
+    ) {
+        return StatusCode::CONFLICT.into_response();
+    }
+
+    if !valid_business_succession_payload(&payload) {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    if payload.get("triggerSettings").is_some() {
+        let trigger_result =
+            crate::succession_validation::TriggerConfigService::validate(&payload, true);
+        if !trigger_result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "errors": trigger_result.errors
+                })),
+            )
+                .into_response();
+        }
+    }
+    if payload.get("allocations").is_some() {
+        let assets = match sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, name FROM business_assets WHERE business_id = $1 AND removed_at IS NULL",
+        )
+        .bind(business_id)
+        .fetch_all(&state.db_pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let successor_ids =
+            match crate::succession_plans::SuccessionPlanRepository::list_successors(
+                &state.db_pool,
+                plan_id,
+            )
+            .await
+            {
+                Ok(rows) => rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        let available = assets
+            .into_iter()
+            .map(|(id, name)| crate::succession_validation::AvailableAsset {
+                id,
+                name,
+                quantity: None,
+            })
+            .collect::<Vec<_>>();
+        let result = crate::succession_validation::AllocationValidator::validate(
+            &payload,
+            &available,
+            &successor_ids,
+        );
+        if !result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"status":"error","errors":result.errors})),
+            )
+                .into_response();
+        }
+    }
+    let trigger_config = payload
+        .get("triggerSettings")
+        .or_else(|| payload.get("trigger"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let updated = crate::succession_plans::SuccessionPlanRepository::update_draft(
+        &state.db_pool,
+        plan_id,
+        &wallet,
+        payload.clone(),
+        trigger_config,
+    )
+    .await;
+    match updated {
+        Ok(Some(mut plan)) => {
+            if let Some(requested_status) =
+                payload.get("status").and_then(serde_json::Value::as_str)
+            {
+                if matches!(requested_status, "submitted" | "cancelled") {
+                    match crate::succession_plans::SuccessionPlanRepository::set_status(
+                        &state.db_pool,
+                        plan_id,
+                        requested_status,
+                    )
+                    .await
+                    {
+                        Ok(Some(updated_plan)) => plan = updated_plan,
+                        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                } else if requested_status != "draft" {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                }
+            }
+            if let Some(rows) = payload
+                .get("allocations")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut allocations = Vec::new();
+                for row in rows {
+                    let Some(asset_id) = row
+                        .get("assetId")
+                        .or_else(|| row.get("asset_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                    else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    let Some(successor_id) = row
+                        .get("successorId")
+                        .or_else(|| row.get("successor_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                    else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    if let Some(percentage) =
+                        row.get("percentage").and_then(serde_json::Value::as_str)
+                    {
+                        let Some(bps) =
+                            crate::succession_validation::percentage_to_basis_points(percentage)
+                        else {
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        };
+                        allocations.push(crate::succession_plans::SuccessionAllocationInput {
+                            asset_id,
+                            successor_id,
+                            allocation_type: "percentage".into(),
+                            basis_points: Some(bps),
+                            quantity: None,
+                        });
+                    } else if let Some(quantity) = row
+                        .get("quantity")
+                        .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+                    {
+                        allocations.push(crate::succession_plans::SuccessionAllocationInput {
+                            asset_id,
+                            successor_id,
+                            allocation_type: "quantity".into(),
+                            basis_points: None,
+                            quantity: Some(quantity),
+                        });
+                    }
+                }
+                if crate::succession_plans::SuccessionPlanRepository::replace_allocations(
+                    &state.db_pool,
+                    plan_id,
+                    &allocations,
+                )
+                .await
+                .is_err()
+                {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+            Json(serde_json::json!({"status":"ok","data":plan})).into_response()
+        }
+        Ok(None) => StatusCode::CONFLICT.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn create_business_succession_plan(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<UserContext>,
@@ -1260,6 +1572,20 @@ async fn create_business_succession_plan(
     }
     if !valid_business_succession_payload(&payload) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    if payload.get("triggerSettings").is_some() || payload.get("trigger").is_some() {
+        let trigger_result =
+            crate::succession_validation::TriggerConfigService::validate(&payload, true);
+        if !trigger_result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "errors": trigger_result.errors
+                })),
+            )
+                .into_response();
+        }
     }
     for value in payload
         .get("assets")
@@ -1277,14 +1603,31 @@ async fn create_business_succession_plan(
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
     }
-    match crate::succession_plans::SuccessionPlanRepository::create(
-        &state.db_pool,
-        &wallet,
-        business_id,
-        payload.clone(),
-    )
-    .await
-    {
+    let requested_status = payload
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("submitted");
+    if !matches!(requested_status, "draft" | "submitted") {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    let create_result = if requested_status == "draft" {
+        crate::succession_plans::SuccessionPlanRepository::create_draft(
+            &state.db_pool,
+            &wallet,
+            business_id,
+            payload.clone(),
+        )
+        .await
+    } else {
+        crate::succession_plans::SuccessionPlanRepository::create(
+            &state.db_pool,
+            &wallet,
+            business_id,
+            payload.clone(),
+        )
+        .await
+    };
+    match create_result {
         Ok(plan) => Json(serde_json::json!({"id": plan.id, "status": plan.status})).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

@@ -30,6 +30,7 @@ pub mod pdf;
 pub mod stellar_anchor;
 pub mod stellar_submit;
 pub mod succession_plans;
+pub mod succession_validation;
 pub mod telemetry;
 pub mod webhooks;
 pub mod will_documents;

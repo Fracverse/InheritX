@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -18,6 +19,8 @@ pub struct SuccessionPlan {
     pub activated_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub version: i32,
+    pub trigger_config_version: i32,
+    pub trigger_config_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +55,27 @@ pub struct SuccessionApproval {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct SuccessionAllocation {
+    pub id: Uuid,
+    pub plan_id: Uuid,
+    pub asset_id: Uuid,
+    pub successor_id: Uuid,
+    pub allocation_type: String,
+    pub basis_points: Option<i32>,
+    pub quantity: Option<Decimal>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuccessionAllocationInput {
+    pub asset_id: Uuid,
+    pub successor_id: Uuid,
+    pub allocation_type: String,
+    pub basis_points: Option<i32>,
+    pub quantity: Option<i64>,
+}
+
 pub struct SuccessionPlanRepository;
 
 impl SuccessionPlanRepository {
@@ -60,6 +84,25 @@ impl SuccessionPlanRepository {
         owner_account: &str,
         business_id: Uuid,
         configuration: Value,
+    ) -> Result<SuccessionPlan, sqlx::Error> {
+        Self::create_with_status(pool, owner_account, business_id, configuration, "submitted").await
+    }
+
+    pub async fn create_draft(
+        pool: &PgPool,
+        owner_account: &str,
+        business_id: Uuid,
+        configuration: Value,
+    ) -> Result<SuccessionPlan, sqlx::Error> {
+        Self::create_with_status(pool, owner_account, business_id, configuration, "draft").await
+    }
+
+    pub async fn create_with_status(
+        pool: &PgPool,
+        owner_account: &str,
+        business_id: Uuid,
+        configuration: Value,
+        status: &str,
     ) -> Result<SuccessionPlan, sqlx::Error> {
         let trigger_config = configuration
             .get("triggerSettings")
@@ -70,15 +113,16 @@ impl SuccessionPlanRepository {
         let plan = sqlx::query_as::<_, SuccessionPlan>(
             r#"INSERT INTO business_succession_plans
                (owner_wallet, owner_account, business_id, configuration, trigger_config, status)
-               VALUES ($1, $1, $2, $3, $4, 'submitted')
+               VALUES ($1, $1, $2, $3, $4, $5)
                RETURNING id, owner_account, business_id, configuration, trigger_config,
                          status, contract_address, onchain_plan_id, created_at, activated_at,
-                         updated_at, version"#,
+                         updated_at, version, trigger_config_version, trigger_config_updated_at"#,
         )
         .bind(owner_account)
         .bind(business_id)
         .bind(&configuration)
         .bind(&trigger_config)
+        .bind(status)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -151,7 +195,7 @@ impl SuccessionPlanRepository {
         sqlx::query_as::<_, SuccessionPlan>(
             r#"SELECT id, owner_account, business_id, configuration, trigger_config,
                       status, contract_address, onchain_plan_id, created_at, activated_at,
-                      updated_at, version
+                      updated_at, version, trigger_config_version, trigger_config_updated_at
                FROM business_succession_plans WHERE id = $1"#,
         )
         .bind(plan_id)
@@ -166,7 +210,7 @@ impl SuccessionPlanRepository {
         sqlx::query_as::<_, SuccessionPlan>(
             r#"SELECT id, owner_account, business_id, configuration, trigger_config,
                       status, contract_address, onchain_plan_id, created_at, activated_at,
-                      updated_at, version
+                      updated_at, version, trigger_config_version, trigger_config_updated_at
                FROM business_succession_plans
                WHERE business_id = $1
                ORDER BY created_at DESC, id"#,
@@ -190,12 +234,89 @@ impl SuccessionPlanRepository {
                WHERE id = $1
                RETURNING id, owner_account, business_id, configuration, trigger_config,
                          status, contract_address, onchain_plan_id, created_at, activated_at,
-                         updated_at, version"#,
+                         updated_at, version, trigger_config_version, trigger_config_updated_at"#,
         )
         .bind(plan_id)
         .bind(status)
         .fetch_optional(pool)
         .await
+    }
+
+    pub async fn update_draft(
+        pool: &PgPool,
+        plan_id: Uuid,
+        owner_account: &str,
+        configuration: Value,
+        trigger_config: Value,
+    ) -> Result<Option<SuccessionPlan>, sqlx::Error> {
+        sqlx::query_as::<_, SuccessionPlan>(
+            r#"UPDATE business_succession_plans
+               SET configuration = $3,
+                   trigger_config = $4,
+                   trigger_config_version = CASE
+                       WHEN trigger_config IS DISTINCT FROM $4 THEN trigger_config_version + 1
+                       ELSE trigger_config_version
+                   END,
+                   trigger_config_updated_at = CASE
+                       WHEN trigger_config IS DISTINCT FROM $4 THEN NOW()
+                       ELSE trigger_config_updated_at
+                   END,
+                   updated_at = NOW(),
+                   version = version + 1
+               WHERE id = $1
+                 AND owner_account = $2
+                 AND status IN ('draft', 'submitted')
+               RETURNING id, owner_account, business_id, configuration, trigger_config,
+                         status, contract_address, onchain_plan_id, created_at, activated_at,
+                         updated_at, version, trigger_config_version, trigger_config_updated_at"#,
+        )
+        .bind(plan_id)
+        .bind(owner_account)
+        .bind(&configuration)
+        .bind(&trigger_config)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn list_filtered(
+        pool: &PgPool,
+        business_id: Uuid,
+        status: Option<&str>,
+        owner_account: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<SuccessionPlan>, i64), sqlx::Error> {
+        let total: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*)
+               FROM business_succession_plans
+               WHERE business_id = $1
+                 AND ($2::text IS NULL OR status = $2)
+                 AND ($3::text IS NULL OR owner_account = $3)"#,
+        )
+        .bind(business_id)
+        .bind(status)
+        .bind(owner_account)
+        .fetch_one(pool)
+        .await?;
+        let rows = sqlx::query_as::<_, SuccessionPlan>(
+            r#"SELECT id, owner_account, business_id, configuration, trigger_config,
+                      status, contract_address, onchain_plan_id, created_at, activated_at,
+                      updated_at, version, trigger_config_version, trigger_config_updated_at
+               FROM business_succession_plans
+               WHERE business_id = $1
+                 AND ($2::text IS NULL OR status = $2)
+                 AND ($3::text IS NULL OR owner_account = $3)
+               ORDER BY created_at DESC, id
+               LIMIT $4 OFFSET $5"#,
+        )
+        .bind(business_id)
+        .bind(status)
+        .bind(owner_account)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+        Ok((rows, total))
     }
 
     pub async fn add_successor(
@@ -293,6 +414,51 @@ impl SuccessionPlanRepository {
                FROM business_succession_approvals
                WHERE plan_id = $1
                ORDER BY requested_at, id"#,
+        )
+        .bind(plan_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    pub async fn replace_allocations(
+        pool: &PgPool,
+        plan_id: Uuid,
+        allocations: &[SuccessionAllocationInput],
+    ) -> Result<Vec<SuccessionAllocation>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM business_succession_allocations WHERE plan_id = $1")
+            .bind(plan_id)
+            .execute(&mut *tx)
+            .await?;
+        for allocation in allocations {
+            sqlx::query(
+                r#"INSERT INTO business_succession_allocations
+                   (plan_id, asset_id, successor_id, allocation_type, basis_points, quantity)
+                   VALUES ($1, $2, $3, $4, $5, $6)"#,
+            )
+            .bind(plan_id)
+            .bind(allocation.asset_id)
+            .bind(allocation.successor_id)
+            .bind(&allocation.allocation_type)
+            .bind(allocation.basis_points)
+            .bind(allocation.quantity.map(Decimal::from))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Self::list_allocations(pool, plan_id).await
+    }
+
+    pub async fn list_allocations(
+        pool: &PgPool,
+        plan_id: Uuid,
+    ) -> Result<Vec<SuccessionAllocation>, sqlx::Error> {
+        sqlx::query_as::<_, SuccessionAllocation>(
+            r#"SELECT id, plan_id, asset_id, successor_id, allocation_type,
+                      basis_points, quantity, created_at
+               FROM business_succession_allocations
+               WHERE plan_id = $1
+               ORDER BY created_at, id"#,
         )
         .bind(plan_id)
         .fetch_all(pool)

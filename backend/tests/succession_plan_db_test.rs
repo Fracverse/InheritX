@@ -172,4 +172,14 @@ fn migration_pair_is_present_and_down_is_reversible() {
     assert!(up.contains("ON DELETE CASCADE"));
     assert!(down.contains("DROP TABLE IF EXISTS business_succession_approvals"));
     assert!(down.contains("DROP COLUMN IF EXISTS owner_account"));
+
+    let allocation_up = include_str!(
+        "../migrations/20261225000000_add_succession_allocations_and_trigger_version.up.sql"
+    );
+    let allocation_down = include_str!(
+        "../migrations/20261225000000_add_succession_allocations_and_trigger_version.down.sql"
+    );
+    assert!(allocation_up.contains("business_succession_allocations"));
+    assert!(allocation_up.contains("trigger_config_version"));
+    assert!(allocation_down.contains("DROP TABLE IF EXISTS business_succession_allocations"));
 }
