@@ -44,8 +44,8 @@ use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
 use crate::{
-    admin_ops, ai_optimization, business_access, business_overview, kyc_documents, plan_documents,
-    plan_ops, will_documents,
+    admin_ops, ai_optimization, business_access, business_succession_rules, business_verification,
+    kyc_documents, plan_documents, plan_ops, will_documents,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -596,6 +596,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/succession-invitations/respond", post(respond_to_successor_invitation))
         .route("/api/succession-invitations", get(list_recipient_invitations))
         .route("/api/succession-invitations/{token}", get(get_recipient_invitation))
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/allocations",
+            get(business_succession_rules::get_allocations)
+                .put(business_succession_rules::update_allocations),
+        )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
         .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))
@@ -656,6 +661,23 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/emergency/risk-override",
             post(admin_ops::set_risk_override),
+        )
+        // Business ownership verification review (Issue #1310)
+        .route(
+            "/api/admin/business-verifications",
+            get(business_verification::list_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}",
+            get(business_verification::get_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/review",
+            post(business_verification::review_verification),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/documents/{document_id}/download",
+            get(business_verification::download_for_review),
         )
         .route_layer(from_fn(jwt_auth_middleware));
 
@@ -975,9 +997,34 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
         .route_layer(from_fn(signature_auth_middleware));
 
+    // Business ownership verification evidence. Wallet signature only; reviews
+    // are admin routes above.
+    let business_verification_routes = Router::new()
+        .route(
+            "/api/businesses/{business_id}/verification",
+            get(business_verification::get_verification),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents",
+            post(business_verification::upload_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents/{document_id}/download",
+            get(business_verification::download_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/submit",
+            post(business_verification::submit_verification),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            business_assets::MAX_ASSET_UPLOAD_BODY_BYTES,
+        ))
+        .route_layer(from_fn(signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_verification_routes)
         .merge(business_document_routes)
         .merge(business_asset_routes)
         .merge(admin_routes)
@@ -1853,31 +1900,28 @@ async fn create_business_succession_plan(
     if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
         return status.into_response();
     }
-    let asset_ids = succession_asset_ids(&payload, business_id);
-    let Some(asset_ids) = asset_ids.filter(|_| valid_business_succession_payload(&payload)) else {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "The plan is incomplete or invalid. Check its assets, successors, allocations and conditions."
-            })),
-        )
-            .into_response();
-    };
-    // Stored in canonical form because assignment checks match on the text.
-    payload["assets"] = serde_json::json!(asset_ids);
-    match store_business_succession_plan(&state, &wallet, business_id, &asset_ids, &payload).await {
-        Ok(Ok(id)) => Json(serde_json::json!({"id": id, "status": "submitted"})).into_response(),
-        Ok(Err(ineligible)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "Some selected assets cannot be included in this plan.",
-                "ineligible_assets": ineligible,
-            })),
-        )
-            .into_response(),
-        Err(error) => {
-            tracing::error!(%error, "Storing a business succession plan failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    if let Some(rejection) =
+        business_succession_rules::submission_rejection(&state.db_pool, business_id, &payload).await
+    {
+        return rejection;
+    }
+    if !valid_business_succession_payload(&payload) {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    for value in payload
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .expect("validated assets")
+    {
+        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        };
+        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
+            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
+            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        if !eligible {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
     }
 }

@@ -6,6 +6,8 @@ pub mod business_access;
 pub mod business_assets;
 pub mod business_overview;
 pub mod business_succession;
+pub mod business_succession_rules;
+pub mod business_verification;
 pub mod cache;
 pub mod compliance;
 pub mod config;
