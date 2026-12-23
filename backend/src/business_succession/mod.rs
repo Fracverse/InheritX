@@ -19,11 +19,13 @@ pub mod verification;
 
 use crate::api::AppState;
 use crate::auth::UserContext;
-use crate::business_access::{caller_wallet, Role};
+use crate::business_access::caller_wallet;
 use crate::business_succession::authz::{authorize_business_action, AuthzError, SuccessionAction};
-use crate::business_succession::domain::{ApprovalDecision, ApproverRole, SuccessionPlanStatus};
+use crate::business_succession::domain::{ApprovalDecision, SuccessionPlanStatus};
 use crate::business_succession::profiles::DEFAULT_PAGE_SIZE;
-use crate::business_succession::services::{BusinessSuccessionService, ServiceError};
+use crate::business_succession::services::{
+    BusinessSuccessionService, GuardianInput, ServiceError,
+};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -35,9 +37,10 @@ use uuid::Uuid;
 
 pub use authz::{AuthorizationPolicy, AuthorizedCaller};
 pub use domain::{
-    ApprovalQuorum, ApprovalRecord, AssetLedgerType, AssetVerificationStatus,
-    BusinessProfileStatus, BusinessSuccessionOverview, BusinessSuccessionPlan, DomainError,
-    PlanWithTransitions, SuccessorAllocation, SuccessorRecord, TriggerCondition,
+    ApprovalQuorum, ApprovalRecord, ApprovalRequestRecord, AssetLedgerType,
+    AssetVerificationStatus, BusinessProfileStatus, BusinessSuccessionGuardian,
+    BusinessSuccessionOverview, BusinessSuccessionPlan, DomainError, PlanWithTransitions,
+    ProofOfLifeRecord, SuccessorAllocation, SuccessorRecord, TriggerCondition,
 };
 pub use events::{DomainEvent, DomainEventType, OutboxStatus, RetryPolicy};
 pub use profiles::{
@@ -73,6 +76,27 @@ pub struct RecordApprovalRequest {
     pub decision: ApprovalDecision,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGuardianHttpRequest {
+    pub wallet_address: String,
+    pub name: String,
+    pub email: String,
+    #[serde(default)]
+    pub phone: Option<String>,
+    pub responsibility: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateApprovalRequestHttpRequest {
+    #[serde(default)]
+    pub expires_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LinkProofOfLifeHttpRequest {
+    pub linked_plan_id: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,14 +142,6 @@ fn required_action_for_transition(target: SuccessionPlanStatus) -> SuccessionAct
         SuccessionPlanStatus::Triggering => SuccessionAction::TriggerExecution,
         SuccessionPlanStatus::Cancelled => SuccessionAction::CancelPlan,
         _ => SuccessionAction::EditPlanDraft,
-    }
-}
-
-fn approver_role_from_business_role(role: Role) -> ApproverRole {
-    match role {
-        Role::Owner => ApproverRole::Owner,
-        Role::Admin => ApproverRole::Admin,
-        Role::Editor | Role::Viewer => ApproverRole::Guardian,
     }
 }
 
@@ -268,26 +284,16 @@ pub async fn record_business_succession_approval(
         .into_response();
     }
 
-    let caller = match authorize_business_action(
-        &state.db_pool,
-        &ctx,
-        business_id,
-        SuccessionAction::ApprovePlan,
-    )
-    .await
-    {
-        Ok(caller) => caller,
-        Err(err) => return err.into_response(),
+    let wallet = match caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return AuthzError::WalletRequired.into_response(),
     };
-
-    let approver_role = approver_role_from_business_role(caller.role);
     match coordinator(&state)
         .approvals
         .record_decision(
             business_id,
             plan_id,
-            &caller.wallet,
-            approver_role,
+            &wallet,
             body.decision,
             body.reason.as_deref(),
         )
@@ -302,6 +308,374 @@ pub async fn record_business_succession_approval(
                     "quorum": quorum,
                 }
             })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/guardians`
+pub async fn list_business_succession_guardians(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+    match coordinator(&state)
+        .guardians
+        .list_for_plan(business_id, plan_id)
+        .await
+    {
+        Ok(guardians) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": guardians })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/succession-plans/{plan_id}/guardians`
+pub async fn add_business_succession_guardian(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<CreateGuardianHttpRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ManageGuardians,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    let wallet_address =
+        match stellar_strkey::ed25519::PublicKey::from_string(body.wallet_address.trim()) {
+            Ok(wallet) => wallet.to_string(),
+            Err(_) => {
+                return ServiceError::Conflict("guardian wallet address is invalid".to_string())
+                    .into_response()
+            }
+        };
+    let input = GuardianInput {
+        wallet_address,
+        name: body.name,
+        email: body.email,
+        phone: body.phone,
+        responsibility: body.responsibility,
+    };
+    match coordinator(&state)
+        .guardians
+        .add(business_id, plan_id, &caller.wallet, &input)
+        .await
+    {
+        Ok(guardian) => (
+            StatusCode::CREATED,
+            Json(json!({ "status": "ok", "data": guardian })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `PUT /api/businesses/{business_id}/succession-plans/{plan_id}/guardians/{guardian_id}`
+pub async fn update_business_succession_guardian(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id, guardian_id)): Path<(Uuid, Uuid, Uuid)>,
+    Json(body): Json<CreateGuardianHttpRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ManageGuardians,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    let wallet_address =
+        match stellar_strkey::ed25519::PublicKey::from_string(body.wallet_address.trim()) {
+            Ok(wallet) => wallet.to_string(),
+            Err(_) => {
+                return ServiceError::Conflict("guardian wallet address is invalid".to_string())
+                    .into_response()
+            }
+        };
+    let input = GuardianInput {
+        wallet_address,
+        name: body.name,
+        email: body.email,
+        phone: body.phone,
+        responsibility: body.responsibility,
+    };
+    match coordinator(&state)
+        .guardians
+        .update(business_id, plan_id, guardian_id, &caller.wallet, &input)
+        .await
+    {
+        Ok(guardian) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": guardian })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `DELETE /api/businesses/{business_id}/succession-plans/{plan_id}/guardians/{guardian_id}`
+pub async fn remove_business_succession_guardian(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id, guardian_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ManageGuardians,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match coordinator(&state)
+        .guardians
+        .remove(business_id, plan_id, guardian_id, &caller.wallet)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "removed": true })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/succession-plans/{plan_id}/approval-requests`
+pub async fn create_business_succession_approval_request(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<CreateApprovalRequestHttpRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ApprovePlan,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match coordinator(&state)
+        .approvals
+        .create_request(
+            business_id,
+            plan_id,
+            &caller.wallet,
+            body.expires_in_seconds.unwrap_or(604_800),
+        )
+        .await
+    {
+        Ok(request) => {
+            let guardians = match coordinator(&state)
+                .guardians
+                .list_for_plan(business_id, plan_id)
+                .await
+            {
+                Ok(guardians) => guardians,
+                Err(err) => {
+                    tracing::error!(%err, %plan_id, %request.id, "Approval request was created but guardian recipients could not be loaded");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": "Approval request was created, but guardian notifications could not be prepared",
+                            "request_id": request.id,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let mut notified = 0usize;
+            let mut notification_failures = Vec::new();
+            for guardian in guardians.iter().filter(|guardian| {
+                !matches!(guardian.invitation_status.as_str(), "revoked" | "declined")
+            }) {
+                match crate::email::send_guardian_approval_request(
+                    &guardian.email,
+                    &guardian.name,
+                    plan_id,
+                    request.id,
+                    request.expires_at,
+                )
+                .await
+                {
+                    Ok(()) => notified += 1,
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            guardian_id = %guardian.id,
+                            %request.id,
+                            "Failed to notify assigned guardian"
+                        );
+                        notification_failures.push(guardian.id);
+                    }
+                }
+            }
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "status": "ok",
+                    "data": request,
+                    "notifications": {
+                        "sent": notified,
+                        "failed_guardian_ids": notification_failures,
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/approvals`
+pub async fn list_business_succession_approvals(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+    match coordinator(&state)
+        .approvals
+        .list_for_plan(business_id, plan_id)
+        .await
+    {
+        Ok(approvals) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": approvals })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `PUT /api/businesses/{business_id}/succession-plans/{plan_id}/proof-of-life`
+pub async fn link_business_succession_proof_of_life(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<LinkProofOfLifeHttpRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ManageProofOfLife,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match coordinator(&state)
+        .proof_of_life
+        .link_core_plan(business_id, plan_id, body.linked_plan_id, &caller.wallet)
+        .await
+    {
+        Ok(linked_plan_id) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "linked_plan_id": linked_plan_id })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/succession-plans/{plan_id}/check-ins`
+pub async fn record_business_succession_check_in(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ManageProofOfLife,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+    match coordinator(&state)
+        .proof_of_life
+        .record_check_in(business_id, plan_id, &caller.wallet)
+        .await
+    {
+        Ok(check_in) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": check_in })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/check-ins`
+pub async fn list_business_succession_check_ins(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+    match coordinator(&state)
+        .proof_of_life
+        .list_check_ins(business_id, plan_id)
+        .await
+    {
+        Ok(events) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": events })),
         )
             .into_response(),
         Err(err) => err.into_response(),
