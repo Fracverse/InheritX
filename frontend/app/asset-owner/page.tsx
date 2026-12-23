@@ -7,7 +7,6 @@ import { useAppStore } from "@/store";
 import { useWallet } from "@/context/WalletContext";
 import { type Plan } from "@/app/lib/api/plans";
 import { getPlans } from "@/lib/api/dataSource";
-import { getBusinessAccess, type BusinessProfile } from "@/app/lib/api/businesses";
 import InactivityTimerCard from "@/components/plans/InactivityTimerCard";
 import LoanHealthCard from "@/components/loans/LoanHealthCard";
 import RepayLoanModal from "@/components/loans/RepayLoanModal";
@@ -75,11 +74,10 @@ function PlanStatusBadge({ status }: { status: string }) {
 }
 
 function AssetOwnerPageInner() {
-  const { isConnected, address, kit } = useWallet();
+  const { isConnected, address } = useWallet();
   const [plans, setPlans] = useState<Plan[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [businesses, setBusinesses] = useState<BusinessProfile[]>([]);
 
   const connectWs = useAppStore((s) => s.connectWs);
   const disconnectWs = useAppStore((s) => s.disconnectWs);
@@ -112,16 +110,6 @@ function AssetOwnerPageInner() {
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [address]);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!address || !isConnected) { setBusinesses([]); return; }
-    if (!kit) return;
-    getBusinessAccess(kit, address)
-      .then((state) => { if (!cancelled) setBusinesses(state.businesses ?? []); })
-      .catch(() => { if (!cancelled) setBusinesses([]); });
-    return () => { cancelled = true; };
-  }, [address, isConnected, kit]);
 
   // Loan state is keyed by the wallet it was loaded for, so switching wallets
   // shows a loading state instead of the previous wallet's position.
@@ -172,33 +160,14 @@ function AssetOwnerPageInner() {
 
   return (
     <div className="animate-fade-in space-y-6 max-w-5xl">
-      <section aria-labelledby="business-succession-heading" className="rounded-2xl border border-[#33C5E0]/20 bg-gradient-to-br from-[#33C5E0]/10 to-white/[0.02] p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-[#33C5E0]">Business succession</p>
-            <h2 id="business-succession-heading" className="mt-1 text-xl font-semibold text-white">Business Succession dashboard</h2>
-            <p className="mt-1 max-w-xl text-sm text-slate-400">Review your succession plans, designated beneficiaries and pending activity.</p>
-          </div>
-          <Link href="/asset-owner/plans" className="inline-flex items-center gap-2 rounded-xl bg-[#33C5E0] px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-[#55d5eb]">
-            Manage plans <ArrowRight size={15} />
-          </Link>
+      <section aria-labelledby="business-succession-heading" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#33C5E0]/20 bg-gradient-to-br from-[#33C5E0]/10 to-white/[0.02] p-5">
+        <div>
+          <h2 id="business-succession-heading" className="text-base font-semibold text-white">Business Succession</h2>
+          <p className="mt-1 max-w-xl text-sm text-slate-400">Registered businesses, their succession plans, successors and assets in one place.</p>
         </div>
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
-          {[
-            { label: "Total plans", value: plans.length },
-            { label: "Registered businesses", value: businesses.length },
-            { label: "Active plans", value: activePlans.length },
-            { label: "Pending plans", value: plans.filter((plan) => ["PENDING", "SUBMITTED"].includes(plan.status?.toUpperCase() ?? "")).length },
-            { label: "Designated successors", value: totalBeneficiaries },
-          ].map((metric) => (
-            <div key={metric.label} className="rounded-xl border border-white/[0.08] bg-black/10 p-3">
-              <p className="text-xs text-slate-400">{metric.label}</p>
-              <p className="mt-1 text-lg font-semibold text-white">{loading ? "—" : metric.value}</p>
-            </div>
-          ))}
-        </div>
-        {!loading && businesses.length === 0 && <div className="mt-4 flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-slate-400">No registered businesses yet. Add a profile to start a business succession plan.</p><Link href="/asset-owner/businesses/new" className="rounded-xl bg-[#33C5E0] px-3 py-2 text-xs font-semibold text-slate-950">Register a business</Link></div>}
-        {businesses.length > 0 && <div className="mt-4 space-y-2">{businesses.slice(0, 4).map((business) => <Link key={business.id} href={`/asset-owner/businesses/${business.id}`} className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-black/10 p-3 hover:bg-white/5"><span><span className="block text-sm font-medium text-white">{business.name}</span><span className="text-xs capitalize text-slate-400">{business.industry || "Business"} · {business.your_role}</span></span><span className="rounded-full border border-white/10 px-2 py-1 text-[11px] capitalize text-slate-300">{business.status}</span></Link>)}<Link className="inline-block pt-2 text-xs text-[#33C5E0] hover:underline" href="/asset-owner/businesses/new">+ Register another business</Link></div>}
+        <Link href="/asset-owner/business-succession" className="inline-flex items-center gap-2 rounded-xl bg-[#33C5E0] px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-[#55d5eb]">
+          Open dashboard <ArrowRight size={15} />
+        </Link>
       </section>
       {/* Page Title */}
       <div>

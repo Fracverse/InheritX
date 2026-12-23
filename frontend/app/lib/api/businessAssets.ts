@@ -4,8 +4,8 @@
  * Every request is signed by the caller's wallet; the backend checks that wallet's
  * role in the business holding the asset.
  */
-import { StrKey } from "@stellar/stellar-sdk";
 import { ApiError, apiClient, type ApiClient, type ApiResponse } from "./client";
+import { walletHeaders, type WalletSigner } from "./walletSignature";
 
 export type LedgerType = "on_chain" | "off_chain";
 export type AssetVerificationStatus = "unverified" | "pending" | "verified" | "rejected";
@@ -21,7 +21,9 @@ export interface BusinessAssetDocument {
 
 export interface AssociatedPlan {
   id: string;
-  token_address: string;
+  kind: "inheritance" | "business_succession";
+  /** Only inheritance plans hold a token. */
+  token_address: string | null;
   status: string;
   assigned_at: string;
   blocks_removal: boolean;
@@ -38,6 +40,10 @@ export interface BusinessAsset {
   description: string;
   declared_legal_owner: string | null;
   ownership_share_bps: number | null;
+  /** Units held, as a decimal string, when the asset is not held as a share. */
+  quantity: string | null;
+  /** Serial number, share certificate, title deed or similar reference. */
+  identifier: string;
   /** Decimal string; kept as text so large values are not rounded. */
   estimated_value: string | null;
   currency: string | null;
@@ -53,42 +59,38 @@ export interface BusinessAsset {
   documents: BusinessAssetDocument[];
   plans: AssociatedPlan[];
   can_remove: boolean;
+  /** Decided by the backend, which checks it again when a plan is submitted. */
+  eligible_for_plan: boolean;
+  ineligibility_reason: string | null;
 }
 
-export interface AssetSigner {
-  address: string;
-  signMessage: (message: string) => Promise<string>;
-}
+export type BusinessAssetInput = Pick<
+  BusinessAsset,
+  | "name"
+  | "category"
+  | "description"
+  | "declared_legal_owner"
+  | "ownership_share_bps"
+  | "quantity"
+  | "identifier"
+  | "estimated_value"
+  | "currency"
+  | "ledger_type"
+  | "network"
+  | "contract_address"
+  | "transfer_restrictions"
+>;
 
-const toHex = (bytes: Uint8Array) =>
-  Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-
-function signatureToHex(signature: string): string {
-  if (/^[0-9a-f]{128}$/i.test(signature)) return signature;
-  return toHex(Uint8Array.from(atob(signature), (character) => character.charCodeAt(0)));
-}
-
-/** Headers proving control of the wallet for a request without a body. */
-async function walletHeaders(signer: AssetSigner): Promise<Record<string, string>> {
-  if (!StrKey.isValidEd25519PublicKey(signer.address)) {
-    throw new Error("The connected wallet address is not a valid Stellar account.");
-  }
-  const timestamp = Math.floor(Date.now() / 1000);
-  // Matches the backend's canonical "{timestamp}.{body}" payload.
-  const signature = await signer.signMessage(`${timestamp}.`);
-  return {
-    "X-Public-Key": toHex(StrKey.decodeEd25519PublicKey(signer.address)),
-    "X-Timestamp": String(timestamp),
-    "X-Signature": signatureToHex(signature),
-  };
-}
+export type AssetSigner = WalletSigner;
 
 export class BusinessAssetsAPI {
   constructor(private client: ApiClient = apiClient) {}
 
-  private async signedConfig(signer: AssetSigner) {
+  /** `body` must be the object passed to the client, which serialises it the same way. */
+  private async signedConfig(signer: AssetSigner, body?: unknown) {
+    const text = body === undefined ? "" : JSON.stringify(body);
     // Signatures are single-use, so a retry would always be rejected as a replay.
-    return { headers: await walletHeaders(signer), retry: false as const };
+    return { headers: await walletHeaders(signer, text), retry: false as const };
   }
 
   async listBusinessAssets(businessId: string, signer: AssetSigner): Promise<BusinessAsset[]> {
@@ -99,9 +101,9 @@ export class BusinessAssetsAPI {
     return response.data;
   }
 
-  async createBusinessAsset(businessId: string, input: Omit<BusinessAsset, "id" | "business_id" | "business_name" | "registered_by" | "verification_status" | "verified_at" | "valued_at" | "created_at" | "updated_at" | "documents" | "plans" | "can_remove">, signer: AssetSigner): Promise<BusinessAsset> {
+  async createBusinessAsset(businessId: string, input: BusinessAssetInput, signer: AssetSigner): Promise<BusinessAsset> {
     const response = await this.client.post<ApiResponse<BusinessAsset>>(
-      `/api/businesses/${encodeURIComponent(businessId)}/assets`, input, await this.signedConfig(signer),
+      `/api/businesses/${encodeURIComponent(businessId)}/assets`, input, await this.signedConfig(signer, input),
     );
     if (!response.data) throw new ApiError("The server returned no asset data.");
     return response.data;
@@ -123,9 +125,9 @@ export class BusinessAssetsAPI {
     );
   }
 
-  async updateBusinessAsset(assetId: string, input: Parameters<BusinessAssetsAPI["createBusinessAsset"]>[1], signer: AssetSigner): Promise<BusinessAsset> {
+  async updateBusinessAsset(assetId: string, input: BusinessAssetInput, signer: AssetSigner): Promise<BusinessAsset> {
     const response = await this.client.put<ApiResponse<BusinessAsset>>(
-      `/api/business-assets/${encodeURIComponent(assetId)}`, input, await this.signedConfig(signer),
+      `/api/business-assets/${encodeURIComponent(assetId)}`, input, await this.signedConfig(signer, input),
     );
     if (!response.data) throw new ApiError("The server returned no asset data.");
     return response.data;
@@ -136,10 +138,11 @@ export class BusinessAssetsAPI {
     if (!["application/pdf", "image/jpeg", "image/png"].includes(file.type)) throw new Error("Upload a PDF, JPEG, or PNG document.");
     const bytes = new Uint8Array(await file.arrayBuffer());
     let binary = ""; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const body = { document_type: "supporting_evidence", filename: file.name, content_type: file.type, content_base64: btoa(binary) };
     const response = await this.client.post<ApiResponse<BusinessAssetDocument>>(
       `/api/business-assets/${encodeURIComponent(assetId)}/documents`,
-      { document_type: "supporting_evidence", filename: file.name, content_type: file.type, content_base64: btoa(binary) },
-      await this.signedConfig(signer),
+      body,
+      { ...(await this.signedConfig(signer, body)), timeout: 60_000 },
     );
     if (!response.data) throw new ApiError("The server returned no document data.");
     return response.data;

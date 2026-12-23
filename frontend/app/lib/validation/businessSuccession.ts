@@ -14,6 +14,7 @@ import {
 
 // Mirrors MAX_NAME_CHARS in backend/src/business_access.rs.
 export const MAX_NAME_LENGTH = 120;
+export const MAX_RELATIONSHIP_LENGTH = 100;
 export const MAX_DESCRIPTION_LENGTH = 2000;
 export const MAX_ADDRESS_LENGTH = 500;
 export const MAX_IDENTIFIER_LENGTH = 100;
@@ -208,6 +209,18 @@ export function validateBusinessRegistration(
   return toResult(errors);
 }
 
+/** An unfinished profile only needs a name, but what is filled in must be valid. */
+export function validateBusinessDraft(draft: BusinessRegistrationDraft): ValidationResult {
+  const { errors } = validateBusinessRegistration(draft);
+  return toResult(
+    Object.fromEntries(
+      Object.entries(errors).filter(
+        ([key]) => key === "name" || draft[key as keyof BusinessRegistrationDraft].trim(),
+      ),
+    ),
+  );
+}
+
 export function validateBusinessAsset(draft: BusinessAssetDraft): ValidationResult {
   const errors: Errors = {};
 
@@ -274,7 +287,7 @@ export function validateSuccessors(successors: SuccessorDraft[]): ValidationResu
       `${key}.relationship`,
       "Relationship to the business",
       successor.relationship,
-      MAX_NAME_LENGTH,
+      MAX_RELATIONSHIP_LENGTH,
     );
 
     if (!email) {

@@ -31,23 +31,23 @@ fn verification_status_state_machine_enforces_valid_transitions_and_profile_mapp
     use VerificationStatus::*;
 
     // Happy path: Draft -> Submitted -> UnderReview -> Approved
-    assert_eq!(Draft.transition(Submitted), Ok(Submitted));
-    assert_eq!(Submitted.transition(UnderReview), Ok(UnderReview));
-    assert_eq!(UnderReview.transition(Approved), Ok(Approved));
+    assert_eq!(Draft.transition(Submitted).unwrap(), Submitted);
+    assert_eq!(Submitted.transition(UnderReview).unwrap(), UnderReview);
+    assert_eq!(UnderReview.transition(Approved).unwrap(), Approved);
 
     // Additional-documents correction loop: UnderReview -> AdditionalDocumentsRequired -> Submitted
     assert_eq!(
-        UnderReview.transition(AdditionalDocumentsRequired),
-        Ok(AdditionalDocumentsRequired)
+        UnderReview.transition(AdditionalDocumentsRequired).unwrap(),
+        AdditionalDocumentsRequired
     );
     assert_eq!(
-        AdditionalDocumentsRequired.transition(Submitted),
-        Ok(Submitted)
+        AdditionalDocumentsRequired.transition(Submitted).unwrap(),
+        Submitted
     );
 
     // Rejection and resubmission
-    assert_eq!(UnderReview.transition(Rejected), Ok(Rejected));
-    assert_eq!(Rejected.transition(Submitted), Ok(Submitted));
+    assert_eq!(UnderReview.transition(Rejected).unwrap(), Rejected);
+    assert_eq!(Rejected.transition(Submitted).unwrap(), Submitted);
 
     // Terminal state Approved cannot transition further
     assert!(Approved.allowed_transitions().is_empty());
@@ -179,8 +179,8 @@ fn reviewer_authorization_only_permits_authorized_reviewer_roles() {
             role: role.to_string(),
         };
         assert_eq!(
-            require_authorized_reviewer(&ctx),
-            Ok("reviewer-1".to_string())
+            require_authorized_reviewer(&ctx).unwrap(),
+            "reviewer-1".to_string()
         );
     }
 

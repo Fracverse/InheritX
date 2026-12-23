@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
+import { categoryLabel, trimDecimal } from "@/app/lib/businessAssetDisplay";
 import {
   AlertCircle,
   ArrowLeft,
@@ -208,7 +209,7 @@ function AssetDetails({ assetId }: { assetId: string }) {
         </button>
         <div className="min-w-0">
           <h1 className="text-xl font-semibold text-white break-words">{asset.name}</h1>
-          <p className="text-xs text-slate-400 mt-0.5">{asset.category}</p>
+          <p className="text-xs text-slate-400 mt-0.5">{categoryLabel(asset.category)}</p>
           <div className="flex flex-wrap gap-2 mt-2">
             <LedgerBadge onChain={onChain} />
             <span className={`${BADGE} ${verification.className}`}>{verification.label}</span>
@@ -256,6 +257,8 @@ function AssetDetails({ assetId }: { assetId: string }) {
           <InfoRow label="Declared share">
             {asset.ownership_share_bps === null ? "Not declared" : `${asset.ownership_share_bps / 100}%`}
           </InfoRow>
+          {asset.quantity && <InfoRow label="Quantity">{trimDecimal(asset.quantity)}</InfoRow>}
+          {asset.identifier && <InfoRow label="Identification">{asset.identifier}</InfoRow>}
         </dl>
       </section>
 
@@ -324,21 +327,34 @@ function AssetDetails({ assetId }: { assetId: string }) {
           <p className="text-sm text-slate-400">This asset is not assigned to a succession plan.</p>
         ) : (
           <ul className="space-y-2">
-            {asset.plans.map((plan) => (
-              <li key={plan.id}>
-                <Link
-                  href={`/asset-owner/plans/${encodeURIComponent(plan.id)}`}
-                  className="flex items-center gap-3 p-3 rounded-xl bg-white/[0.03] border border-white/5 hover:bg-white/5"
-                >
+            {asset.plans.map((plan) => {
+              const isSuccession = plan.kind === "business_succession";
+              const row = "flex items-center gap-3 p-3 rounded-xl bg-white/[0.03] border border-white/5";
+              const summary = (
+                <>
                   <span className="flex-1 min-w-0">
-                    <span className="block text-sm text-slate-200 truncate">{plan.token_address} Plan</span>
+                    <span className="block text-sm text-slate-200 truncate">
+                      {isSuccession ? "Business succession plan" : `${plan.token_address} Plan`}
+                    </span>
                     <span className="block text-xs text-slate-400 font-mono truncate">{plan.id}</span>
                     <span className="block text-xs text-slate-400">Assigned {formatDate(plan.assigned_at)}</span>
                   </span>
                   <span className={`${BADGE} ${PLAN_STATUS[plan.status] ?? NEUTRAL}`}>{plan.status.replace(/_/g, " ")}</span>
-                </Link>
-              </li>
-            ))}
+                </>
+              );
+              return (
+                <li key={plan.id}>
+                  {/* Business succession plans have no page under /plans. */}
+                  {isSuccession ? (
+                    <div className={row}>{summary}</div>
+                  ) : (
+                    <Link href={`/asset-owner/plans/${encodeURIComponent(plan.id)}`} className={`${row} hover:bg-white/5`}>
+                      {summary}
+                    </Link>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
