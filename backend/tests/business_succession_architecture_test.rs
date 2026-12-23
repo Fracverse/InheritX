@@ -181,6 +181,10 @@ fn approval_quorum_evaluates_threshold_and_rejections() {
     assert!(!unmet.is_satisfied());
     assert_eq!(unmet.remaining(), 1);
 
+    let expired_does_not_count = ApprovalQuorum::new(2, &[Approved, Expired, Pending]).unwrap();
+    assert!(!expired_does_not_count.is_satisfied());
+    assert_eq!(expired_does_not_count.approved, 1);
+
     // Any active rejection blocks quorum even if approvals meet threshold.
     let blocked = ApprovalQuorum::new(2, &[Approved, Approved, Rejected]).unwrap();
     assert!(!blocked.is_satisfied());
@@ -204,7 +208,9 @@ fn authorization_policy_enforces_rbac_matrix_across_all_roles() {
         RegisterAsset,
         RemoveAsset,
         ManageSuccessors,
+        ManageGuardians,
         EditPlanDraft,
+        ManageProofOfLife,
         SubmitPlan,
         ApprovePlan,
         ActivatePlan,
@@ -231,6 +237,14 @@ fn authorization_policy_enforces_rbac_matrix_across_all_roles() {
     ));
     assert!(matches!(
         AuthorizationPolicy::authorize(Admin, CancelPlan),
+        Err(AuthzError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        AuthorizationPolicy::authorize(Admin, ManageGuardians),
+        Err(AuthzError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        AuthorizationPolicy::authorize(Editor, ManageProofOfLife),
         Err(AuthzError::Forbidden { .. })
     ));
 

@@ -6,8 +6,8 @@ ALTER TABLE kyc_documents ADD CONSTRAINT kyc_documents_document_type_check
     CHECK (document_type IN ('id', 'address_proof', 'selfie', 'business_registration', 'business_logo'));
 
 ALTER TABLE businesses
-    ADD COLUMN updated_at TIMESTAMPTZ,
-    ADD COLUMN logo_document_id UUID REFERENCES kyc_documents (id) ON DELETE SET NULL;
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS logo_document_id UUID REFERENCES kyc_documents (id) ON DELETE SET NULL;
 UPDATE businesses SET updated_at = created_at;
 ALTER TABLE businesses
     ALTER COLUMN updated_at SET DEFAULT NOW(),

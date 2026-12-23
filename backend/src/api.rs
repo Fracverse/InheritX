@@ -574,7 +574,48 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/businesses/{business_id}/succession-plans",
-            post(create_business_succession_plan),
+            get(crate::business_succession::list_business_succession_plans)
+                .post(create_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession/overview",
+            get(crate::business_succession::get_business_succession_overview),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}",
+            get(crate::business_succession::get_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/transition",
+            post(crate::business_succession::transition_business_succession_plan),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/guardians",
+            get(crate::business_succession::list_business_succession_guardians)
+                .post(crate::business_succession::add_business_succession_guardian),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/guardians/{guardian_id}",
+            put(crate::business_succession::update_business_succession_guardian)
+                .delete(crate::business_succession::remove_business_succession_guardian),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/approval-requests",
+            post(crate::business_succession::create_business_succession_approval_request),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/approvals",
+            get(crate::business_succession::list_business_succession_approvals)
+                .post(crate::business_succession::record_business_succession_approval),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/proof-of-life",
+            put(crate::business_succession::link_business_succession_proof_of_life),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/check-ins",
+            get(crate::business_succession::list_business_succession_check_ins)
+                .post(crate::business_succession::record_business_succession_check_in),
         )
         .route(
             "/api/businesses/{business_id}/succession-plans/{plan_id}/successors",
