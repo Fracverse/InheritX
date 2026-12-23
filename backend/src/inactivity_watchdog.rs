@@ -270,6 +270,17 @@ impl InactivityWatchdogService {
                   AND p.last_ping IS NOT NULL
                   AND p.inactivity_deadline_at <= NOW()
                   AND (
+                        $5::boolean
+                        OR NOT EXISTS (
+                            SELECT 1 FROM business_succession_plans bsp
+                            WHERE bsp.linked_plan_id = p.id
+                        )
+                      )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM business_succession_plans bsp
+                      WHERE bsp.linked_plan_id = p.id AND bsp.status <> 'active'
+                  )
+                  AND (
                         COALESCE(p.status, 'ACTIVE') = $4
                         OR (
                              $5::boolean
@@ -296,6 +307,22 @@ impl InactivityWatchdogService {
         .bind(TRIGGERING_STATUS)
         .fetch_all(&mut *tx)
         .await?;
+
+        if !expired_plans.is_empty() {
+            let core_plan_ids: Vec<Uuid> = expired_plans.iter().map(|plan| plan.id).collect();
+            sqlx::query(
+                "INSERT INTO business_succession_check_ins
+                    (business_id, plan_id, linked_plan_id, owner_wallet, event_type, source_last_ping)
+                 SELECT bsp.business_id, bsp.id, p.id, p.owner_address, 'missed', p.last_ping
+                 FROM business_succession_plans bsp
+                 JOIN plans p ON p.id = bsp.linked_plan_id
+                 WHERE p.id = ANY($1)
+                 ON CONFLICT (linked_plan_id, event_type, source_last_ping) DO NOTHING",
+            )
+            .bind(&core_plan_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(expired_plans)
@@ -375,6 +402,7 @@ impl InactivityWatchdogService {
         tx_hash: &str,
         attempts: u32,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin().await?;
         sqlx::query(
             r#"
             UPDATE plans
@@ -389,8 +417,17 @@ impl InactivityWatchdogService {
         .bind(TRIGGERED_STATUS)
         .bind(tx_hash)
         .bind(attempts as i32)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE business_succession_plans
+             SET status = 'triggered', updated_at = NOW()
+             WHERE linked_plan_id = $1 AND status IN ('active', 'triggering')",
+        )
+        .bind(plan.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
         Ok(())
     }

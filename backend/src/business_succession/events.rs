@@ -28,6 +28,12 @@ pub enum DomainEventType {
     PlanSubmitted,
     ApprovalRecorded,
     ApprovalQuorumReached,
+    ApprovalRequestCreated,
+    GuardianAdded,
+    GuardianUpdated,
+    GuardianRemoved,
+    ProofOfLifeRecorded,
+    ProofOfLifeMissed,
     PlanStateTransitioned,
     ContractTxPrepared,
     ContractTxSubmitted,
@@ -52,6 +58,12 @@ impl DomainEventType {
             Self::PlanSubmitted => "succession.plan_submitted",
             Self::ApprovalRecorded => "succession.approval_recorded",
             Self::ApprovalQuorumReached => "succession.approval_quorum_reached",
+            Self::ApprovalRequestCreated => "succession.approval_request_created",
+            Self::GuardianAdded => "succession.guardian_added",
+            Self::GuardianUpdated => "succession.guardian_updated",
+            Self::GuardianRemoved => "succession.guardian_removed",
+            Self::ProofOfLifeRecorded => "succession.proof_of_life_recorded",
+            Self::ProofOfLifeMissed => "succession.proof_of_life_missed",
             Self::PlanStateTransitioned => "succession.plan_state_transitioned",
             Self::ContractTxPrepared => "succession.contract_tx_prepared",
             Self::ContractTxSubmitted => "succession.contract_tx_submitted",
@@ -154,7 +166,7 @@ pub async fn record_event_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     event: &DomainEvent,
 ) -> Result<(), sqlx::Error> {
-    record_event_on_conn(&mut **tx, event).await
+    record_event_on_conn(tx, event).await
 }
 
 /// Persists a [`DomainEvent`] on an existing PostgreSQL connection.

@@ -31,7 +31,9 @@ pub enum SuccessionAction {
     RegisterAsset,
     RemoveAsset,
     ManageSuccessors,
+    ManageGuardians,
     EditPlanDraft,
+    ManageProofOfLife,
     SubmitPlan,
     ApprovePlan,
     ActivatePlan,
@@ -95,7 +97,8 @@ impl AuthorizationPolicy {
             }
             ManageAdmins => Some(Permission::ManageAdmins),
             // High-impact lifecycle actions require the business Owner.
-            ArchiveBusiness | SubmitPlan | ActivatePlan | TriggerExecution | CancelPlan => None,
+            ArchiveBusiness | ManageGuardians | ManageProofOfLife | SubmitPlan | ActivatePlan
+            | TriggerExecution | CancelPlan => None,
         }
     }
 

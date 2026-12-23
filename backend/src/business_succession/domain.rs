@@ -441,13 +441,57 @@ pub struct ApprovalRecord {
     pub id: Uuid,
     pub business_id: Uuid,
     pub plan_id: Uuid,
+    pub request_id: Option<Uuid>,
     pub approver_wallet: String,
     pub approver_role: ApproverRole,
     pub decision: ApprovalDecision,
     pub reason: Option<String>,
     pub signature_digest: Option<String>,
     pub decided_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct BusinessSuccessionGuardian {
+    pub id: Uuid,
+    pub business_id: Uuid,
+    pub plan_id: Uuid,
+    pub wallet_address: String,
+    pub name: String,
+    pub email: String,
+    pub phone: Option<String>,
+    pub responsibility: String,
+    pub invitation_status: String,
+    pub invited_at: DateTime<Utc>,
+    pub accepted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ApprovalRequestRecord {
+    pub id: Uuid,
+    pub business_id: Uuid,
+    pub plan_id: Uuid,
+    pub created_by: String,
+    pub required_approvals: i32,
+    pub status: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ProofOfLifeRecord {
+    pub id: i64,
+    pub business_id: Uuid,
+    pub plan_id: Uuid,
+    pub linked_plan_id: Uuid,
+    pub owner_wallet: String,
+    pub event_type: String,
+    pub source_last_ping: i64,
+    pub recorded_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

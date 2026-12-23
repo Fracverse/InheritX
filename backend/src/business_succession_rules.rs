@@ -72,7 +72,7 @@ fn check_conditions(plan: &Value, today: NaiveDate) -> Result<(), String> {
             .get("scheduledDate")
             .and_then(Value::as_str)
             .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
-        if !date.is_some_and(|date| date > today) {
+        if date.is_none_or(|date| date <= today) {
             return Err("The succession date must be a valid date in the future.".into());
         }
     } else if is_set("scheduledDate") {

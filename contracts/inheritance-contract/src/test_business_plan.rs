@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 //! Tests for the Business Succession plan activation record (#1312).
 
 use super::{business_plan::BusinessPlanActivatedEvent, *};
@@ -120,7 +118,7 @@ fn the_owner_must_authorize_the_activation() {
         invoke: &MockAuthInvoke {
             contract: &f.client.address,
             fn_name: "activate_business_plan",
-            args: (&f.owner, &f.plan_ref, &f.config_hash).into_val(&f.env),
+            args: (f.owner.clone(), f.plan_ref.clone(), f.config_hash.clone()).into_val(&f.env),
             sub_invokes: &[],
         },
     }]);

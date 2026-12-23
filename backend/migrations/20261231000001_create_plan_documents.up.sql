@@ -2,7 +2,7 @@
 -- each upload adds an immutable, numbered version. The bytes live in
 -- PLAN_DOCUMENT_STORAGE_DIR.
 
-CREATE TABLE plan_documents (
+CREATE TABLE IF NOT EXISTS plan_documents (
     id UUID PRIMARY KEY,
     plan_id UUID NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
     category TEXT NOT NULL CHECK (
@@ -12,9 +12,9 @@ CREATE TABLE plan_documents (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX plan_documents_plan_id_idx ON plan_documents (plan_id);
+CREATE INDEX IF NOT EXISTS plan_documents_plan_id_idx ON plan_documents (plan_id);
 
-CREATE TABLE plan_document_versions (
+CREATE TABLE IF NOT EXISTS plan_document_versions (
     id UUID PRIMARY KEY,
     document_id UUID NOT NULL REFERENCES plan_documents (id) ON DELETE CASCADE,
     version INTEGER NOT NULL CHECK (version > 0),
@@ -35,7 +35,7 @@ CREATE TABLE plan_document_versions (
 -- Wallets, besides the plan owner, allowed to read a document. Grants are
 -- explicit rather than derived from `beneficiaries` or `emergency_guardians`,
 -- so editing those tables never exposes a document.
-CREATE TABLE plan_document_grants (
+CREATE TABLE IF NOT EXISTS plan_document_grants (
     document_id UUID NOT NULL REFERENCES plan_documents (id) ON DELETE CASCADE,
     wallet_address TEXT NOT NULL,
     PRIMARY KEY (document_id, wallet_address)

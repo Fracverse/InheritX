@@ -146,6 +146,16 @@ pub struct InvocationOutcome {
     pub return_value: Option<ScVal>,
 }
 
+/// What the RPC currently knows about a submitted transaction.
+#[derive(Debug, Clone)]
+pub enum TransactionLookup {
+    Succeeded(InvocationOutcome),
+    Failed(String),
+    NotFound {
+        oldest_ledger_close_time: Option<i64>,
+    },
+}
+
 /// A transaction that was included in a ledger and succeeded.
 #[derive(Debug, Clone)]
 pub struct ConfirmedTransaction {

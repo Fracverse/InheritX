@@ -271,10 +271,10 @@ fn configuration_requirements(configuration: &Value, today: NaiveDate) -> Vec<Re
         ));
     }
     if condition == "scheduled"
-        && !configuration["scheduledDate"]
+        && configuration["scheduledDate"]
             .as_str()
             .and_then(|date| date.parse::<NaiveDate>().ok())
-            .is_some_and(|date| date >= today)
+            .is_none_or(|date| date < today)
     {
         missing.push(requirement(
             "conditions",
@@ -302,10 +302,10 @@ fn unresolved_requirements(
     assets: &[AssetSummary],
 ) -> Vec<Requirement> {
     let mut missing = configuration_requirements(configuration, Utc::now().date_naive());
-    if business.status == "rejected" {
+    if business.status != "verified" {
         missing.push(requirement(
             "business",
-            "The business profile was rejected. Update it before activating a plan.",
+            "The business must be verified before activating a plan.",
         ));
     }
     let selected = configuration["assets"].as_array().map_or(0, Vec::len);
@@ -318,8 +318,8 @@ fn unresolved_requirements(
     for asset in assets {
         let problem = if !asset.available {
             "has been removed from the business"
-        } else if asset.verification_status == "rejected" {
-            "failed verification"
+        } else if asset.verification_status != "verified" {
+            "has not completed verification"
         } else if asset.committed_elsewhere {
             "is already part of another active plan"
         } else {
@@ -415,12 +415,46 @@ async fn plan_view(
 ) -> Result<Value, sqlx::Error> {
     let (business, assets) =
         fetch_context(conn, plan.business_id, Some(plan.id), &plan.configuration).await?;
-    let submitted = plan.status == "submitted";
-    let unresolved = if submitted {
+    let submitted = matches!(plan.status.as_str(), "submitted" | "pending_approval");
+    let mut unresolved = if submitted {
         unresolved_requirements(&plan.configuration, &business, &assets)
     } else {
         Vec::new()
     };
+    if submitted {
+        let required_guardians = plan.configuration["guardianCount"].as_i64().unwrap_or(0);
+        let assigned_guardians: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM business_succession_guardians
+             WHERE business_id = $1 AND plan_id = $2
+               AND invitation_status NOT IN ('revoked', 'declined')",
+        )
+        .bind(plan.business_id)
+        .bind(plan.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if required_guardians > 0 && assigned_guardians < required_guardians {
+            unresolved.push(requirement(
+                "guardians",
+                format!("Assign at least {required_guardians} guardians to this plan."),
+            ));
+        }
+        let approval_met: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM business_succession_approval_requests
+                WHERE plan_id = $1 AND status = 'approved'
+                  AND completed_at <= expires_at
+             )",
+        )
+        .bind(plan.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !approval_met {
+            unresolved.push(requirement(
+                "guardians",
+                "The required guardian approvals must be recorded before activation.",
+            ));
+        }
+    }
     let mut actions = Vec::new();
     if submitted && role == Role::Owner && plan.owner_wallet == wallet {
         if unresolved.is_empty() {
@@ -428,6 +462,15 @@ async fn plan_view(
         }
         actions.push("withdraw");
     }
+    let activation_attempts =
+        sqlx::query_as::<_, (Uuid, String, String, DateTime<Utc>, Option<String>)>(
+            "SELECT id, transaction_hash, status, created_at, failure_reason
+         FROM business_plan_activation_attempts
+         WHERE plan_id = $1 ORDER BY created_at DESC, id DESC",
+        )
+        .bind(plan.id)
+        .fetch_all(&mut *conn)
+        .await?;
     Ok(json!({
         "id": plan.id,
         "business_id": plan.business_id,
@@ -449,6 +492,15 @@ async fn plan_view(
             "plan_reference": hex::encode(plan_reference(plan.id)),
             "configuration_hash": hex::encode(configuration_hash(
                 plan.id, plan.business_id, &plan.configuration)),
+            "attempts": activation_attempts.into_iter().map(|(id, transaction_hash, status, created_at, failure_reason)| {
+                json!({
+                    "id": id,
+                    "transaction_hash": transaction_hash,
+                    "status": status,
+                    "created_at": created_at,
+                    "failure_reason": failure_reason,
+                })
+            }).collect::<Vec<_>>(),
         },
     }))
 }
@@ -545,7 +597,7 @@ pub async fn withdraw_plan(
     let mut tx = state.db_pool.begin().await?;
     let (plan, role) = authorized_plan(&mut tx, plan_id, &wallet, true).await?;
     require_plan_owner(&plan, role, &wallet)?;
-    if plan.status != "submitted" {
+    if !matches!(plan.status.as_str(), "submitted" | "pending_approval") {
         return Err(rejected(
             StatusCode::CONFLICT,
             "Only a submitted plan can be withdrawn",
@@ -602,11 +654,34 @@ pub async fn activate_plan(
     {
         return Ok(answer);
     }
+    sqlx::query(
+        "INSERT INTO business_plan_activation_attempts
+            (plan_id, owner_wallet, transaction_hash, status)
+         VALUES ($1, $2, $3, 'pending')
+         ON CONFLICT (plan_id, transaction_hash) DO UPDATE
+         SET updated_at = NOW()
+         WHERE business_plan_activation_attempts.status = 'pending'",
+    )
+    .bind(plan_id)
+    .bind(&wallet)
+    .bind(&tx_hash)
+    .execute(&mut *conn)
+    .await?;
     // Do not hold a pooled connection while waiting for the network.
     drop(conn);
 
     let client = &state.stellar_submit;
     let (Some(contract), Some(contract_id)) = (client.contract(), client.contract_id()) else {
+        sqlx::query(
+            "UPDATE business_plan_activation_attempts
+             SET status = 'failed', failure_reason = 'activation contract is not configured',
+                 updated_at = NOW()
+             WHERE plan_id = $1 AND transaction_hash = $2 AND status = 'pending'",
+        )
+        .bind(plan_id)
+        .bind(&tx_hash)
+        .execute(&state.db_pool)
+        .await?;
         return Err(rejected(
             StatusCode::SERVICE_UNAVAILABLE,
             "On-chain activation is not configured on this server",
@@ -625,6 +700,16 @@ pub async fn activate_plan(
                 .into_response())
         }
         Err(StellarSubmitError::TransactionFailed { .. }) => {
+            sqlx::query(
+                "UPDATE business_plan_activation_attempts
+                 SET status = 'failed', failure_reason = 'transaction failed on the network',
+                     updated_at = NOW()
+                 WHERE plan_id = $1 AND transaction_hash = $2 AND status = 'pending'",
+            )
+            .bind(plan_id)
+            .bind(&tx_hash)
+            .execute(&state.db_pool)
+            .await?;
             return Err(rejected(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "The transaction failed on the network. The plan was not activated",
@@ -661,6 +746,18 @@ pub async fn activate_plan(
         plan_reference(plan.id),
         hash,
     ) {
+        sqlx::query(
+            "UPDATE business_plan_activation_attempts
+             SET status = 'failed',
+                 failure_reason = 'transaction does not activate the reviewed plan',
+                 updated_at = NOW()
+             WHERE plan_id = $1 AND transaction_hash = $2 AND status = 'pending'",
+        )
+        .bind(plan_id)
+        .bind(&tx_hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Err(rejected(
             StatusCode::UNPROCESSABLE_ENTITY,
             "This transaction does not activate the reviewed plan. The plan was not activated",
@@ -682,6 +779,15 @@ pub async fn activate_plan(
     .bind(contract_id)
     .bind(hex::encode(hash))
     .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE business_plan_activation_attempts
+         SET status = 'confirmed', failure_reason = NULL, updated_at = NOW()
+         WHERE plan_id = $1 AND transaction_hash = $2",
+    )
+    .bind(plan_id)
+    .bind(&tx_hash)
+    .execute(&mut *tx)
     .await?;
     plan.status = "active".to_string();
     plan.activated_at = Some(activated_at);
@@ -707,7 +813,7 @@ async fn activation_blocker(
         let view = plan_view(conn, &state.stellar_submit, plan, role, wallet).await?;
         return Ok(Some(Json(view).into_response()));
     }
-    if plan.status != "submitted" {
+    if !matches!(plan.status.as_str(), "submitted" | "pending_approval") {
         return Err(rejected(
             StatusCode::CONFLICT,
             "Only a submitted plan can be activated",
@@ -715,7 +821,39 @@ async fn activation_blocker(
     }
     let (business, assets) =
         fetch_context(conn, plan.business_id, Some(plan.id), &plan.configuration).await?;
-    let unresolved = unresolved_requirements(&plan.configuration, &business, &assets);
+    let mut unresolved = unresolved_requirements(&plan.configuration, &business, &assets);
+    let required_guardians = plan.configuration["guardianCount"].as_i64().unwrap_or(0);
+    let assigned_guardians: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM business_succession_guardians
+         WHERE business_id = $1 AND plan_id = $2
+           AND invitation_status NOT IN ('revoked', 'declined')",
+    )
+    .bind(plan.business_id)
+    .bind(plan.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if required_guardians > 0 && assigned_guardians < required_guardians {
+        unresolved.push(requirement(
+            "guardians",
+            format!("Assign at least {required_guardians} guardians to this plan."),
+        ));
+    }
+    let approval_met: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM business_succession_approval_requests
+            WHERE plan_id = $1 AND status = 'approved'
+              AND completed_at <= expires_at
+         )",
+    )
+    .bind(plan.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !approval_met {
+        unresolved.push(requirement(
+            "guardians",
+            "The required guardian approvals must be recorded before activation.",
+        ));
+    }
     if unresolved.is_empty() {
         return Ok(None);
     }

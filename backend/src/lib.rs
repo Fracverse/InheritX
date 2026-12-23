@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod business_access;
 pub mod business_assets;
+pub mod business_overview;
 pub mod business_plan_activation;
 pub mod business_succession;
 pub mod business_succession_rules;
@@ -27,12 +28,14 @@ pub mod middleware;
 pub mod password;
 pub mod plan_documents;
 pub mod plan_ops;
+pub mod succession_lifecycle;
 
 #[cfg(feature = "pdf")]
 pub mod pdf;
 
 pub mod stellar_anchor;
 pub mod stellar_submit;
+pub mod succession_execution;
 pub mod telemetry;
 pub mod webhooks;
 pub mod will_documents;
