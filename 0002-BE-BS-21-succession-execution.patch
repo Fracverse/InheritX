@@ -1,0 +1,1258 @@
+diff --git a/backend/migrations/20261231000003_create_succession_executions.down.sql b/backend/migrations/20261231000003_create_succession_executions.down.sql
+new file mode 100644
+index 0000000..43db76f
+--- /dev/null
++++ b/backend/migrations/20261231000003_create_succession_executions.down.sql
+@@ -0,0 +1,2 @@
++DROP TABLE IF EXISTS succession_execution_assets;
++DROP TABLE IF EXISTS succession_executions;
+diff --git a/backend/migrations/20261231000003_create_succession_executions.up.sql b/backend/migrations/20261231000003_create_succession_executions.up.sql
+new file mode 100644
+index 0000000..5ee9979
+--- /dev/null
++++ b/backend/migrations/20261231000003_create_succession_executions.up.sql
+@@ -0,0 +1,30 @@
++-- BE-BS-21: succession execution orchestration.
++-- One row per plan: the primary key is what prevents duplicate executions.
++CREATE TABLE IF NOT EXISTS succession_executions (
++    plan_id UUID PRIMARY KEY REFERENCES plans (id) ON DELETE CASCADE,
++    status TEXT NOT NULL CHECK (status IN (
++        'SUBMITTING', 'SUBMITTED', 'TRIGGER_FAILED',
++        'AWAITING_CLAIMS', 'PARTIALLY_FAILED', 'COMPLETED')),
++    tx_hash TEXT,
++    attempts INTEGER NOT NULL DEFAULT 0,
++    last_error TEXT,
++    -- Held by the request that is submitting; expires if that worker dies.
++    lease_until TIMESTAMPTZ,
++    submitted_at TIMESTAMPTZ,
++    confirmed_at TIMESTAMPTZ,
++    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
++);
++
++-- 'contract' rows mirror on-chain allocations; 'payout' rows mirror `payouts`.
++CREATE TABLE IF NOT EXISTS succession_execution_assets (
++    plan_id UUID NOT NULL REFERENCES succession_executions (plan_id) ON DELETE CASCADE,
++    kind TEXT NOT NULL CHECK (kind IN ('contract', 'payout')),
++    asset TEXT NOT NULL,
++    recipient TEXT NOT NULL,
++    allocation_bps INTEGER,
++    status TEXT NOT NULL CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
++    failure_reason TEXT,
++    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++    PRIMARY KEY (plan_id, kind, asset, recipient)
++);
+diff --git a/backend/src/api.rs b/backend/src/api.rs
+index 051a86c..9f7782f 100644
+--- a/backend/src/api.rs
++++ b/backend/src/api.rs
+@@ -693,6 +693,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
+             "/api/admin/business-verifications/{business_id}/documents/{document_id}/download",
+             get(business_verification::download_for_review),
+         )
++        // Succession execution orchestration (BE-BS-21)
++        .route(
++            "/api/admin/plans/{id}/execution",
++            get(crate::succession_execution::get_execution)
++                .post(crate::succession_execution::start_execution),
++        )
++        .route(
++            "/api/admin/plans/{id}/execution/reconcile",
++            post(crate::succession_execution::reconcile_execution),
++        )
+         .route_layer(from_fn(jwt_auth_middleware));
+ 
+     // Plan operations targeted by the frontend PlansAPI (Issue #1275).
+diff --git a/backend/src/lib.rs b/backend/src/lib.rs
+index e577b70..46b8a0a 100644
+--- a/backend/src/lib.rs
++++ b/backend/src/lib.rs
+@@ -34,6 +34,7 @@ pub mod pdf;
+ 
+ pub mod stellar_anchor;
+ pub mod stellar_submit;
++pub mod succession_execution;
+ pub mod telemetry;
+ pub mod webhooks;
+ pub mod will_documents;
+diff --git a/backend/src/succession_execution.rs b/backend/src/succession_execution.rs
+new file mode 100644
+index 0000000..29afb1a
+--- /dev/null
++++ b/backend/src/succession_execution.rs
+@@ -0,0 +1,702 @@
++//! Succession execution orchestration (BE-BS-21).
++//!
++//! The inheritance contract splits execution in two. The backend can submit the
++//! *trigger*; each *transfer* is a claim that only the beneficiary can sign
++//! (`claimer.require_auth()` plus their claim code). So this service submits
++//! the trigger and then tracks every allocation by reading contract state. It
++//! never moves assets itself, and never reports a transfer the chain has not.
++//!
++//! Every call starts by reading the chain, so calling it again is always safe.
++
++use crate::api::{guardian_unlock_threshold, AppState};
++use crate::stellar_submit::{StellarSubmitClient, StellarSubmitError, TransactionLookup};
++use axum::{
++    extract::{Path, State},
++    http::StatusCode,
++    response::{IntoResponse, Response},
++    Json,
++};
++use chrono::{DateTime, Utc};
++use serde::Serialize;
++use serde_json::json;
++use sqlx::PgPool;
++use std::sync::Arc;
++use std::time::Duration;
++use stellar_xdr::{ScAddress, ScMap, ScVal};
++use uuid::Uuid;
++
++const MAX_ATTEMPTS: i32 = 3;
++const BACKOFF: Duration = Duration::from_millis(500);
++/// Longer than a full retry cycle, shorter than the watchdog's 15 minute
++/// stale-claim window.
++const LEASE_SECS: f64 = 600.0;
++/// Submitted transactions are valid for 300s; after this an unseen one can no
++/// longer be included, so submitting again is safe.
++const RESUBMIT_AFTER_SECS: i64 = 360;
++const BASIS_POINTS: u64 = 10_000;
++
++#[derive(Debug, thiserror::Error)]
++pub enum ExecutionError {
++    #[error("Plan not found")]
++    PlanNotFound,
++    #[error("This plan has not been executed")]
++    NotStarted,
++    #[error("Plan is not eligible for execution: {0}")]
++    NotEligible(&'static str),
++    #[error("An execution is already in progress for this plan")]
++    InProgress,
++    #[error("On-chain execution is not configured")]
++    NotConfigured,
++    #[error("Contract state could not be read")]
++    Chain(#[from] StellarSubmitError),
++    #[error("Database error")]
++    Database(#[from] sqlx::Error),
++}
++
++#[derive(Debug, Serialize, sqlx::FromRow)]
++pub struct ExecutionAsset {
++    pub kind: String,
++    pub asset: String,
++    pub recipient: String,
++    pub allocation_bps: Option<i32>,
++    pub status: String,
++    pub failure_reason: Option<String>,
++}
++
++#[derive(Debug, Serialize)]
++pub struct Execution {
++    pub plan_id: Uuid,
++    pub status: String,
++    pub tx_hash: Option<String>,
++    pub attempts: i32,
++    pub last_error: Option<String>,
++    pub confirmed_at: Option<DateTime<Utc>>,
++    pub assets: Vec<ExecutionAsset>,
++}
++
++#[derive(Debug, sqlx::FromRow)]
++struct PlanRow {
++    status: String,
++    is_active: bool,
++    is_paused: bool,
++    onchain_plan_id: Option<i64>,
++    deadline_passed: bool,
++    in_flight_elsewhere: bool,
++}
++
++#[derive(Debug, sqlx::FromRow)]
++struct Record {
++    status: String,
++    tx_hash: Option<String>,
++    attempts: i32,
++    last_error: Option<String>,
++    submitted_at: Option<DateTime<Utc>>,
++    confirmed_at: Option<DateTime<Utc>>,
++}
++
++/// Which contract entry point the collected approvals allow.
++#[derive(Debug)]
++enum TriggerPath {
++    Inactivity,
++    Guardians(Vec<String>),
++}
++
++async fn load_plan<'e>(
++    db: impl sqlx::PgExecutor<'e>,
++    plan_id: Uuid,
++    for_update: bool,
++) -> Result<PlanRow, ExecutionError> {
++    let lock = if for_update { "FOR UPDATE" } else { "" };
++    sqlx::query_as::<_, PlanRow>(&format!(
++        "SELECT COALESCE(status, 'ACTIVE') AS status, \
++                COALESCE(is_active, true) AS is_active, is_paused, onchain_plan_id, \
++                COALESCE(last_ping IS NOT NULL AND inactivity_deadline_at <= NOW(), false) \
++                    AS deadline_passed, \
++                COALESCE(status = 'TRIGGERING' AND trigger_started_at \
++                    > NOW() - make_interval(secs => 900), false) AS in_flight_elsewhere \
++         FROM plans WHERE id = $1 {lock}"
++    ))
++    .bind(plan_id)
++    .fetch_optional(db)
++    .await?
++    .ok_or(ExecutionError::PlanNotFound)
++}
++
++async fn load_record(db: &PgPool, plan_id: Uuid) -> Result<Option<Record>, sqlx::Error> {
++    sqlx::query_as(
++        "SELECT status, tx_hash, attempts, last_error, submitted_at, confirmed_at \
++         FROM succession_executions WHERE plan_id = $1",
++    )
++    .bind(plan_id)
++    .fetch_optional(db)
++    .await
++}
++
++/// The stored execution, without touching the chain.
++pub async fn get(db: &PgPool, plan_id: Uuid) -> Result<Execution, ExecutionError> {
++    let record = load_record(db, plan_id)
++        .await?
++        .ok_or(ExecutionError::NotStarted)?;
++    let assets = sqlx::query_as(
++        "SELECT kind, asset, recipient, allocation_bps, status, failure_reason \
++         FROM succession_execution_assets WHERE plan_id = $1 \
++         ORDER BY kind, asset, recipient",
++    )
++    .bind(plan_id)
++    .fetch_all(db)
++    .await?;
++    Ok(Execution {
++        plan_id,
++        status: record.status,
++        tx_hash: record.tx_hash,
++        attempts: record.attempts,
++        last_error: record.last_error,
++        confirmed_at: record.confirmed_at,
++        assets,
++    })
++}
++
++fn client_and_id<'a>(
++    client: &'a StellarSubmitClient,
++    plan: &PlanRow,
++) -> Result<(&'a StellarSubmitClient, u64), ExecutionError> {
++    if !client.soroban_enabled() {
++        return Err(ExecutionError::NotConfigured);
++    }
++    let id = plan
++        .onchain_plan_id
++        .and_then(|id| u64::try_from(id).ok())
++        .ok_or(ExecutionError::NotEligible("plan has no on-chain id"))?;
++    Ok((client, id))
++}
++
++async fn is_triggered(client: &StellarSubmitClient, id: u64) -> Result<bool, StellarSubmitError> {
++    let info = client
++        .simulate_contract("get_inheritance_trigger", vec![ScVal::U64(id)])
++        .await?;
++    Ok(field(&info, "triggered_at").is_some())
++}
++
++/// Trigger conditions and approvals. Guardian approvals are only required to
++/// execute before the inactivity deadline.
++async fn check_conditions(
++    db: &PgPool,
++    plan_id: Uuid,
++    plan: &PlanRow,
++) -> Result<TriggerPath, ExecutionError> {
++    let reject = |why| Err(ExecutionError::NotEligible(why));
++    if !plan.is_active {
++        return reject("plan is not active");
++    }
++    if plan.is_paused {
++        return reject("plan is paused");
++    }
++    if !matches!(
++        plan.status.as_str(),
++        "ACTIVE" | "TRIGGERING" | "TRIGGER_FAILED" | "TRIGGERED"
++    ) {
++        return reject("plan status does not allow execution");
++    }
++    if plan.deadline_passed {
++        return Ok(TriggerPath::Inactivity);
++    }
++    let signers: Vec<String> = sqlx::query_scalar(
++        "SELECT guardian_address FROM guardian_signatures WHERE plan_id = $1 \
++         ORDER BY created_at, guardian_address",
++    )
++    .bind(plan_id)
++    .fetch_all(db)
++    .await?;
++    if signers.len() < guardian_unlock_threshold() as usize {
++        return reject("inactivity deadline has not passed and guardian approvals are missing");
++    }
++    Ok(TriggerPath::Guardians(signers))
++}
++
++/// The approved allocations, as the contract holds them.
++struct OnChainPlan {
++    token: String,
++    /// `(allocation_bps, is_claimed)` in contract order.
++    beneficiaries: Vec<(u32, bool)>,
++}
++
++async fn read_onchain_plan(
++    client: &StellarSubmitClient,
++    id: u64,
++) -> Result<OnChainPlan, ExecutionError> {
++    let value = client
++        .simulate_contract("get_plan_details", vec![ScVal::U64(id)])
++        .await?;
++    parse_plan(&value).ok_or(ExecutionError::NotEligible(
++        "the contract holds no readable allocations for this plan",
++    ))
++}
++
++fn field<'a>(value: &'a ScVal, name: &str) -> Option<&'a ScVal> {
++    let ScVal::Map(Some(ScMap(entries))) = value else {
++        return None;
++    };
++    entries
++        .iter()
++        .find(|e| matches!(&e.key, ScVal::Symbol(s) if s.0.as_slice() == name.as_bytes()))
++        .map(|e| &e.val)
++}
++
++fn address_string(value: &ScVal) -> Option<String> {
++    match value {
++        ScVal::Address(ScAddress::Contract(id)) => {
++            Some(stellar_strkey::Contract(id.0 .0).to_string())
++        }
++        _ => None,
++    }
++}
++
++fn parse_plan(value: &ScVal) -> Option<OnChainPlan> {
++    let ScVal::Vec(Some(list)) = field(value, "beneficiaries")? else {
++        return None;
++    };
++    let beneficiaries = list
++        .iter()
++        .map(
++            |b| match (field(b, "allocation_bp")?, field(b, "is_claimed")?) {
++                (ScVal::U32(bps), ScVal::Bool(claimed)) => Some((*bps, *claimed)),
++                _ => None,
++            },
++        )
++        .collect::<Option<Vec<_>>>()?;
++    Some(OnChainPlan {
++        token: address_string(field(value, "token")?)?,
++        beneficiaries,
++    })
++}
++
++fn require_full_allocation(plan: &OnChainPlan) -> Result<(), ExecutionError> {
++    let total: u64 = plan.beneficiaries.iter().map(|b| u64::from(b.0)).sum();
++    if total != BASIS_POINTS {
++        return Err(ExecutionError::NotEligible(
++            "approved allocations do not add up to 100%",
++        ));
++    }
++    Ok(())
++}
++
++/// Executes a plan, or returns the existing execution brought up to date.
++pub async fn execute(
++    db: &PgPool,
++    client: &StellarSubmitClient,
++    plan_id: Uuid,
++) -> Result<Execution, ExecutionError> {
++    let plan = load_plan(db, plan_id, false).await?;
++    let (client, id) = client_and_id(client, &plan)?;
++
++    // Someone else (watchdog, guardians, an earlier attempt) may have done it.
++    // If the chain cannot be read, nothing is submitted.
++    if is_triggered(client, id).await? {
++        return reconcile_triggered(db, client, plan_id, id).await;
++    }
++
++    let path = check_conditions(db, plan_id, &plan).await?;
++    require_full_allocation(&read_onchain_plan(client, id).await?)?;
++
++    // A transaction we sent earlier may still land.
++    if let Some(record) = load_record(db, plan_id).await? {
++        if let (true, Some(hash)) = (record.status == "SUBMITTED", &record.tx_hash) {
++            let expired = record
++                .submitted_at
++                .is_none_or(|at| (Utc::now() - at).num_seconds() > RESUBMIT_AFTER_SECS);
++            match client.lookup_transaction(hash).await? {
++                TransactionLookup::Failed(_) => {}
++                TransactionLookup::NotFound { .. } if expired => {}
++                _ => return get(db, plan_id).await,
++            }
++        }
++    }
++
++    claim(db, plan_id).await?;
++    submit(db, client, plan_id, id, &path).await?;
++    get(db, plan_id).await
++}
++
++/// Takes the exclusive right to submit for this plan.
++async fn claim(db: &PgPool, plan_id: Uuid) -> Result<(), ExecutionError> {
++    let mut tx = db.begin().await?;
++    let plan = load_plan(&mut *tx, plan_id, true).await?;
++    let ours: bool = sqlx::query_scalar(
++        "SELECT EXISTS(SELECT 1 FROM succession_executions \
++         WHERE plan_id = $1 AND status IN ('SUBMITTING', 'SUBMITTED'))",
++    )
++    .bind(plan_id)
++    .fetch_one(&mut *tx)
++    .await?;
++    // The watchdog and the guardian unlock mark their claim on the plan row.
++    if plan.in_flight_elsewhere && !ours {
++        return Err(ExecutionError::InProgress);
++    }
++    let claimed = sqlx::query(
++        "INSERT INTO succession_executions AS e (plan_id, status, lease_until) \
++         VALUES ($1, 'SUBMITTING', NOW() + make_interval(secs => $2)) \
++         ON CONFLICT (plan_id) DO UPDATE \
++         SET status = 'SUBMITTING', lease_until = EXCLUDED.lease_until, updated_at = NOW() \
++         WHERE e.lease_until IS NULL OR e.lease_until < NOW()",
++    )
++    .bind(plan_id)
++    .bind(LEASE_SECS)
++    .execute(&mut *tx)
++    .await?;
++    if claimed.rows_affected() == 0 {
++        return Err(ExecutionError::InProgress);
++    }
++    sqlx::query("UPDATE plans SET status = 'TRIGGERING', trigger_started_at = NOW() WHERE id = $1")
++        .bind(plan_id)
++        .execute(&mut *tx)
++        .await?;
++    tx.commit().await?;
++    Ok(())
++}
++
++/// Submits the trigger with bounded retries, then records what the chain says.
++async fn submit(
++    db: &PgPool,
++    client: &StellarSubmitClient,
++    plan_id: Uuid,
++    id: u64,
++    path: &TriggerPath,
++) -> Result<(), ExecutionError> {
++    let mut attempts = 0;
++    let mut hash = None;
++    let mut error = None;
++    let mut unknown = false;
++
++    while attempts < MAX_ATTEMPTS {
++        // A lost response does not mean a lost transaction: look before resending.
++        if attempts > 0 {
++            tokio::time::sleep(BACKOFF * (1 << (attempts - 1))).await;
++            match is_triggered(client, id).await {
++                Ok(false) => {}
++                Ok(true) => break,
++                Err(e) => {
++                    error = Some(e.to_string());
++                    unknown = true;
++                    break;
++                }
++            }
++        }
++        attempts += 1;
++        let result = match path {
++            TriggerPath::Inactivity => client.trigger_inheritance(id).await,
++            TriggerPath::Guardians(signers) => client.guardian_emergency_trigger(id, signers).await,
++        };
++        match result {
++            Ok(outcome) => {
++                hash = Some(outcome.tx_hash);
++                error = None;
++                break;
++            }
++            Err(e) => {
++                error = Some(e.to_string());
++                match e {
++                    // Still pending: resending now could double-submit.
++                    StellarSubmitError::Timeout { hash: sent } => {
++                        hash = Some(sent);
++                        unknown = true;
++                        break;
++                    }
++                    StellarSubmitError::Network(_) | StellarSubmitError::Rpc(_) => {}
++                    StellarSubmitError::TransactionFailed { hash: sent, .. } => {
++                        hash = Some(sent);
++                        break;
++                    }
++                    _ => break,
++                }
++            }
++        }
++    }
++
++    // Only contract state decides whether the trigger happened.
++    let confirmed = is_triggered(client, id).await;
++    let status = match confirmed {
++        Ok(true) => "AWAITING_CLAIMS",
++        // Accepted or possibly pending, but not visible yet.
++        Ok(false) if unknown || error.is_none() => "SUBMITTED",
++        Ok(false) => "TRIGGER_FAILED",
++        Err(_) => "SUBMITTED",
++    };
++    if status == "AWAITING_CLAIMS" {
++        error = None;
++    }
++
++    sqlx::query(
++        "UPDATE succession_executions SET status = $2, tx_hash = COALESCE($3, tx_hash), \
++         attempts = attempts + $4, last_error = $5, lease_until = NULL, \
++         submitted_at = NOW(), updated_at = NOW() WHERE plan_id = $1",
++    )
++    .bind(plan_id)
++    .bind(status)
++    .bind(&hash)
++    .bind(attempts)
++    .bind(&error)
++    .execute(db)
++    .await?;
++    sqlx::query(
++        "UPDATE plans SET trigger_attempts = trigger_attempts + $2, last_trigger_error = $3, \
++         status = CASE WHEN $4 = 'TRIGGER_FAILED' THEN 'TRIGGER_FAILED' ELSE status END \
++         WHERE id = $1",
++    )
++    .bind(plan_id)
++    .bind(attempts)
++    .bind(&error)
++    .bind(status)
++    .execute(db)
++    .await?;
++
++    if status == "AWAITING_CLAIMS" {
++        reconcile_triggered(db, client, plan_id, id).await?;
++    }
++    Ok(())
++}
++
++/// Brings an existing execution in line with the contract. Never submits.
++pub async fn reconcile(
++    db: &PgPool,
++    client: &StellarSubmitClient,
++    plan_id: Uuid,
++) -> Result<Execution, ExecutionError> {
++    let plan = load_plan(db, plan_id, false).await?;
++    load_record(db, plan_id)
++        .await?
++        .ok_or(ExecutionError::NotStarted)?;
++    let (client, id) = client_and_id(client, &plan)?;
++    if is_triggered(client, id).await? {
++        reconcile_triggered(db, client, plan_id, id).await
++    } else {
++        get(db, plan_id).await
++    }
++}
++
++async fn upsert_contract_asset<'e>(
++    db: impl sqlx::PgExecutor<'e>,
++    plan_id: Uuid,
++    asset: &str,
++    recipient: &str,
++    allocation_bps: Option<i32>,
++    completed: bool,
++) -> Result<(), sqlx::Error> {
++    sqlx::query(
++        "INSERT INTO succession_execution_assets \
++         (plan_id, kind, asset, recipient, allocation_bps, status) \
++         VALUES ($1, 'contract', $2, $3, $4, $5) \
++         ON CONFLICT (plan_id, kind, asset, recipient) \
++         DO UPDATE SET status = EXCLUDED.status, updated_at = NOW()",
++    )
++    .bind(plan_id)
++    .bind(asset)
++    .bind(recipient)
++    .bind(allocation_bps)
++    .bind(if completed { "COMPLETED" } else { "PENDING" })
++    .execute(db)
++    .await?;
++    Ok(())
++}
++
++async fn reconcile_triggered(
++    db: &PgPool,
++    client: &StellarSubmitClient,
++    plan_id: Uuid,
++    id: u64,
++) -> Result<Execution, ExecutionError> {
++    // Read everything from the chain before writing anything.
++    let onchain = read_onchain_plan(client, id).await?;
++
++    // Extra ("basket") tokens. The contract exposes only the remaining balance
++    // per token, not who has claimed, so each token is tracked as one item.
++    let tokens = client
++        .simulate_contract("get_basket_tokens", vec![ScVal::U64(id)])
++        .await?;
++    let tracked: Vec<String> = sqlx::query_scalar(
++        "SELECT asset FROM succession_execution_assets \
++         WHERE plan_id = $1 AND kind = 'contract' AND recipient = '*'",
++    )
++    .bind(plan_id)
++    .fetch_all(db)
++    .await?;
++    let mut basket = Vec::new();
++    if let ScVal::Vec(Some(tokens)) = &tokens {
++        for token in tokens.iter() {
++            let Some(asset) = address_string(token) else {
++                continue;
++            };
++            let balance = client
++                .simulate_contract("get_basket_balance", vec![ScVal::U64(id), token.clone()])
++                .await?;
++            let empty = matches!(balance, ScVal::U64(0));
++            // A token that was never funded is not a transfer.
++            if !empty || tracked.contains(&asset) {
++                basket.push((asset, empty));
++            }
++        }
++    }
++
++    let mut tx = db.begin().await?;
++    // Also covers triggers this service did not submit.
++    sqlx::query(
++        "INSERT INTO succession_executions (plan_id, status, confirmed_at) \
++         VALUES ($1, 'AWAITING_CLAIMS', NOW()) \
++         ON CONFLICT (plan_id) DO UPDATE SET \
++         confirmed_at = COALESCE(succession_executions.confirmed_at, NOW()), \
++         last_error = NULL, lease_until = NULL, updated_at = NOW()",
++    )
++    .bind(plan_id)
++    .execute(&mut *tx)
++    .await?;
++
++    for (index, (bps, claimed)) in onchain.beneficiaries.iter().enumerate() {
++        upsert_contract_asset(
++            &mut *tx,
++            plan_id,
++            &onchain.token,
++            &format!("beneficiary:{index}"),
++            i32::try_from(*bps).ok(),
++            *claimed,
++        )
++        .await?;
++    }
++    for (asset, empty) in &basket {
++        upsert_contract_asset(&mut *tx, plan_id, asset, "*", None, *empty).await?;
++    }
++
++    // Off-chain payout legs. `completed` needs proof, as in execution_status.
++    sqlx::query(
++        "INSERT INTO succession_execution_assets \
++         (plan_id, kind, asset, recipient, status, failure_reason) \
++         SELECT p.plan_id, 'payout', pl.token_address, p.id::text, \
++           CASE WHEN p.status::text = 'failed' THEN 'FAILED' \
++                WHEN p.status::text = 'completed' AND p.confirmed_at IS NOT NULL \
++                     AND NULLIF(TRIM(p.transaction_reference), '') IS NOT NULL THEN 'COMPLETED' \
++                ELSE 'PENDING' END, \
++           CASE WHEN p.status::text = 'failed' THEN p.failure_reason END \
++         FROM payouts p JOIN plans pl ON pl.id = p.plan_id WHERE p.plan_id = $1 \
++         ON CONFLICT (plan_id, kind, asset, recipient) DO UPDATE SET \
++           status = EXCLUDED.status, failure_reason = EXCLUDED.failure_reason, updated_at = NOW()",
++    )
++    .bind(plan_id)
++    .execute(&mut *tx)
++    .await?;
++
++    // Failures win; completion needs every on-chain item and every fiat leg.
++    sqlx::query(
++        "UPDATE succession_executions SET status = ( \
++           SELECT CASE \
++             WHEN COUNT(*) FILTER (WHERE a.status = 'FAILED') > 0 THEN 'PARTIALLY_FAILED' \
++             WHEN COUNT(*) FILTER (WHERE a.kind = 'contract') > 0 \
++              AND COUNT(*) FILTER (WHERE a.status <> 'COMPLETED' AND (a.kind = 'contract' OR \
++                    EXISTS(SELECT 1 FROM payouts p WHERE p.id::text = a.recipient \
++                           AND p.payout_type::text = 'fiat'))) = 0 THEN 'COMPLETED' \
++             ELSE 'AWAITING_CLAIMS' END \
++           FROM succession_execution_assets a WHERE a.plan_id = $1) \
++         WHERE plan_id = $1",
++    )
++    .bind(plan_id)
++    .execute(&mut *tx)
++    .await?;
++
++    // Never move a plan backwards from CLAIMABLE / PAID_OUT.
++    let promoted: Option<String> = sqlx::query_scalar(
++        "UPDATE plans SET status = 'TRIGGERED', last_trigger_error = NULL, \
++         trigger_tx_hash = COALESCE(trigger_tx_hash, \
++             (SELECT tx_hash FROM succession_executions WHERE plan_id = $1)) \
++         WHERE id = $1 AND COALESCE(status, 'ACTIVE') IN ('ACTIVE', 'TRIGGERING', 'TRIGGER_FAILED') \
++         RETURNING owner_address",
++    )
++    .bind(plan_id)
++    .fetch_optional(&mut *tx)
++    .await?;
++    tx.commit().await?;
++
++    if promoted.is_some() {
++        let payload = json!({ "plan_id": plan_id, "onchain_plan_id": id });
++        if let Err(e) =
++            crate::WebhookDispatcherService::enqueue_event(db, "plan.triggered", &payload).await
++        {
++            tracing::warn!(plan_id = %plan_id, "Failed to enqueue plan.triggered: {e:?}");
++        }
++    }
++    get(db, plan_id).await
++}
++
++async fn invalidate_cache(state: &AppState, plan_id: Uuid) {
++    let row: Result<Option<(String, Vec<String>)>, _> = sqlx::query_as(
++        "SELECT owner_address, ARRAY(SELECT wallet_address FROM beneficiaries WHERE plan_id = $1) \
++         FROM plans WHERE id = $1",
++    )
++    .bind(plan_id)
++    .fetch_optional(&state.db_pool)
++    .await;
++    if let Ok(Some((owner, beneficiaries))) = row {
++        if let Err(e) = state
++            .plan_cache
++            .invalidate_queries(&owner, &beneficiaries)
++            .await
++        {
++            tracing::warn!(plan_id = %plan_id, error = %e, "Failed to invalidate plan cache");
++        }
++    }
++}
++
++fn respond(result: Result<Execution, ExecutionError>) -> Response {
++    let error = match result {
++        Ok(execution) => return Json(json!({ "status": "ok", "data": execution })).into_response(),
++        Err(error) => error,
++    };
++    let code = match &error {
++        ExecutionError::PlanNotFound | ExecutionError::NotStarted => StatusCode::NOT_FOUND,
++        ExecutionError::NotEligible(_) | ExecutionError::InProgress => StatusCode::CONFLICT,
++        ExecutionError::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
++        ExecutionError::Chain(e) => {
++            tracing::error!(error = %e, "Succession execution: chain read failed");
++            StatusCode::BAD_GATEWAY
++        }
++        ExecutionError::Database(e) => {
++            tracing::error!(error = %e, "Succession execution: database error");
++            StatusCode::INTERNAL_SERVER_ERROR
++        }
++    };
++    (code, Json(json!({ "error": error.to_string() }))).into_response()
++}
++
++/// POST /api/admin/plans/{id}/execution
++pub async fn start_execution(
++    State(state): State<Arc<AppState>>,
++    Path(plan_id): Path<Uuid>,
++) -> Response {
++    // Detached so a dropped connection cannot abandon a submission midway.
++    let task = tokio::spawn(async move {
++        let result = execute(&state.db_pool, &state.stellar_submit, plan_id).await;
++        invalidate_cache(&state, plan_id).await;
++        result
++    });
++    match task.await {
++        Ok(result) => respond(result),
++        Err(e) => {
++            tracing::error!(error = %e, "Succession execution task failed");
++            StatusCode::INTERNAL_SERVER_ERROR.into_response()
++        }
++    }
++}
++
++/// GET /api/admin/plans/{id}/execution
++pub async fn get_execution(
++    State(state): State<Arc<AppState>>,
++    Path(plan_id): Path<Uuid>,
++) -> Response {
++    respond(get(&state.db_pool, plan_id).await)
++}
++
++/// POST /api/admin/plans/{id}/execution/reconcile
++pub async fn reconcile_execution(
++    State(state): State<Arc<AppState>>,
++    Path(plan_id): Path<Uuid>,
++) -> Response {
++    let result = reconcile(&state.db_pool, &state.stellar_submit, plan_id).await;
++    invalidate_cache(&state, plan_id).await;
++    respond(result)
++}
+diff --git a/backend/tests/succession_execution_db_test.rs b/backend/tests/succession_execution_db_test.rs
+new file mode 100644
+index 0000000..e6c12a7
+--- /dev/null
++++ b/backend/tests/succession_execution_db_test.rs
+@@ -0,0 +1,467 @@
++//! Succession execution against PostgreSQL and a mock Soroban RPC/Horizon.
++//!
++//! Set `WATCHDOG_TEST_DATABASE_URL` to a throwaway database; otherwise these
++//! skip, like the other DB suites.
++
++use axum::{
++    extract::State,
++    routing::{get, post},
++    Json, Router,
++};
++use inheritx_backend::stellar_submit::{SorobanConfig, StellarSubmitClient, TESTNET_PASSPHRASE};
++use inheritx_backend::succession_execution::{self as execution, Execution, ExecutionError};
++use inheritx_backend::DbManager;
++use serde_json::{json, Value};
++use sqlx::PgPool;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++use stellar_xdr::{
++    ContractId, ExtensionPoint, Hash, HostFunction, Limits, OperationBody, ReadXdr, ScAddress,
++    ScMap, ScMapEntry, ScSymbol, ScVal, SorobanTransactionData, SorobanTransactionMeta,
++    SorobanTransactionMetaExt, TransactionEnvelope, TransactionMeta, TransactionMetaV3, VecM,
++    WriteXdr,
++};
++use uuid::Uuid;
++
++/// How the network treats the next submission.
++#[derive(Default, Clone, Copy, PartialEq)]
++enum Network {
++    #[default]
++    Applies,
++    /// Never included in a ledger.
++    Pending,
++    /// Included, and failed.
++    Fails,
++    /// Applied, but the response to `sendTransaction` is an RPC error.
++    LosesResponse,
++    /// `sendTransaction` errors and nothing happens.
++    Down,
++}
++
++#[derive(Default)]
++struct Chain {
++    network: Network,
++    triggered: bool,
++    unreadable: bool,
++    /// `(allocation_bps, is_claimed)`.
++    beneficiaries: Vec<(u32, bool)>,
++    basket_balance: Option<u64>,
++    sent: Vec<String>,
++    last_function: String,
++}
++
++type Shared = Arc<Mutex<Chain>>;
++
++fn symbol(value: &str) -> ScVal {
++    ScVal::Symbol(ScSymbol(value.try_into().unwrap()))
++}
++
++fn map(entries: Vec<(&str, ScVal)>) -> ScVal {
++    let entries: Vec<_> = entries
++        .into_iter()
++        .map(|(key, val)| ScMapEntry {
++            key: symbol(key),
++            val,
++        })
++        .collect();
++    ScVal::Map(Some(ScMap(entries.try_into().unwrap())))
++}
++
++fn list(values: Vec<ScVal>) -> ScVal {
++    let values: VecM<ScVal> = values.try_into().unwrap();
++    ScVal::Vec(Some(values.into()))
++}
++
++fn token(byte: u8) -> ScVal {
++    ScVal::Address(ScAddress::Contract(ContractId(Hash([byte; 32]))))
++}
++
++async fn rpc(State(chain): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
++    let mut chain = chain.lock().unwrap();
++    let result = match body["method"].as_str().unwrap() {
++        "simulateTransaction" => {
++            let envelope = TransactionEnvelope::from_xdr_base64(
++                body["params"]["transaction"].as_str().unwrap(),
++                Limits::none(),
++            )
++            .unwrap();
++            let TransactionEnvelope::Tx(envelope) = envelope else {
++                panic!("unexpected envelope")
++            };
++            let OperationBody::InvokeHostFunction(op) = &envelope.tx.operations[0].body else {
++                panic!("unexpected operation")
++            };
++            let HostFunction::InvokeContract(call) = &op.host_function else {
++                panic!("unexpected host function")
++            };
++            let function = call.function_name.0.to_string();
++            chain.last_function = function.clone();
++            let value = match function.as_str() {
++                "get_inheritance_trigger" if chain.triggered => {
++                    map(vec![("triggered_at", ScVal::U64(1))])
++                }
++                "get_plan_details" => map(vec![
++                    (
++                        "beneficiaries",
++                        list(
++                            chain
++                                .beneficiaries
++                                .iter()
++                                .map(|&(bps, claimed)| {
++                                    map(vec![
++                                        ("allocation_bp", ScVal::U32(bps)),
++                                        ("is_claimed", ScVal::Bool(claimed)),
++                                    ])
++                                })
++                                .collect(),
++                        ),
++                    ),
++                    ("token", token(5)),
++                ]),
++                "get_basket_tokens" => {
++                    list(chain.basket_balance.map(|_| token(6)).into_iter().collect())
++                }
++                "get_basket_balance" => ScVal::U64(chain.basket_balance.unwrap_or(0)),
++                _ => ScVal::Void,
++            };
++            if chain.unreadable {
++                json!({ "error": "unreadable" })
++            } else {
++                json!({
++                    "transactionData": SorobanTransactionData::default()
++                        .to_xdr_base64(Limits::none()).unwrap(),
++                    "minResourceFee": "100",
++                    "results": [{ "auth": [], "xdr": value.to_xdr_base64(Limits::none()).unwrap() }],
++                })
++            }
++        }
++        "sendTransaction" => {
++            let function = chain.last_function.clone();
++            chain.sent.push(function);
++            if matches!(chain.network, Network::Applies | Network::LosesResponse) {
++                chain.triggered = true;
++            }
++            if matches!(chain.network, Network::LosesResponse | Network::Down) {
++                return Json(json!({ "jsonrpc": "2.0", "id": 1,
++                    "error": { "code": -1, "message": "boom" } }));
++            }
++            json!({ "status": "PENDING" })
++        }
++        "getTransaction" => {
++            let meta = TransactionMeta::V3(TransactionMetaV3 {
++                ext: ExtensionPoint::V0,
++                tx_changes_before: Default::default(),
++                operations: VecM::default(),
++                tx_changes_after: Default::default(),
++                soroban_meta: Some(SorobanTransactionMeta {
++                    ext: SorobanTransactionMetaExt::V0,
++                    events: VecM::default(),
++                    return_value: ScVal::Void,
++                    diagnostic_events: VecM::default(),
++                }),
++            });
++            let status = match chain.network {
++                Network::Pending => "NOT_FOUND",
++                Network::Fails => "FAILED",
++                _ => "SUCCESS",
++            };
++            json!({ "status": status, "oldestLedgerCloseTime": "0",
++                "resultMetaXdr": meta.to_xdr_base64(Limits::none()).unwrap() })
++        }
++        other => panic!("unexpected RPC method {other}"),
++    };
++    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
++}
++
++struct Harness {
++    db: PgPool,
++    client: StellarSubmitClient,
++    chain: Shared,
++    plan: Uuid,
++}
++
++impl Harness {
++    /// A plan past its inactivity deadline, with a 60/40 allocation on-chain.
++    async fn new() -> Option<Self> {
++        let Ok(url) = std::env::var("WATCHDOG_TEST_DATABASE_URL") else {
++            eprintln!("skipping: WATCHDOG_TEST_DATABASE_URL is not set");
++            return None;
++        };
++        let db = PgPool::connect(&url).await.unwrap();
++        DbManager::run_migrations(&db).await.unwrap();
++
++        let chain = Arc::new(Mutex::new(Chain {
++            beneficiaries: vec![(6_000, false), (4_000, false)],
++            ..Chain::default()
++        }));
++        let server = Router::new()
++            .route("/", post(rpc))
++            .route(
++                "/accounts/{id}",
++                get(|| async { Json(json!({ "sequence": "1" })) }),
++            )
++            .with_state(chain.clone());
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
++        let client = StellarSubmitClient::new(url.clone())
++            .with_soroban(SorobanConfig {
++                rpc_url: url,
++                contract_id: stellar_strkey::Contract([2; 32]).to_string(),
++                network_passphrase: TESTNET_PASSPHRASE.to_string(),
++                signer_secret: stellar_strkey::ed25519::PrivateKey([3; 32]).to_string(),
++                poll_interval: Duration::from_millis(10),
++                poll_timeout: Duration::from_millis(50),
++            })
++            .unwrap();
++
++        let onchain_id = (Uuid::new_v4().as_u128() >> 66) as i64;
++        let plan = sqlx::query_scalar(
++            "INSERT INTO plans (owner_address, token_address, amount, grace_period, \
++             grace_period_seconds, last_ping, is_active, status, onchain_plan_id) \
++             VALUES ('TEST_EXECUTION', 'TOKEN', 1000, 1, 1, $1, true, 'ACTIVE', $2) RETURNING id",
++        )
++        .bind(chrono::Utc::now().timestamp() - 10_000)
++        .bind(onchain_id)
++        .fetch_one(&db)
++        .await
++        .unwrap();
++        Some(Self {
++            db,
++            client,
++            chain,
++            plan,
++        })
++    }
++
++    async fn execute(&self) -> Result<Execution, ExecutionError> {
++        execution::execute(&self.db, &self.client, self.plan).await
++    }
++
++    async fn reconcile(&self) -> Execution {
++        execution::reconcile(&self.db, &self.client, self.plan)
++            .await
++            .unwrap()
++    }
++
++    fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
++        self.chain.lock().unwrap()
++    }
++
++    async fn sql(&self, query: &str) {
++        sqlx::query(query)
++            .bind(self.plan)
++            .execute(&self.db)
++            .await
++            .unwrap();
++    }
++
++    async fn plan_status(&self) -> String {
++        sqlx::query_scalar("SELECT status FROM plans WHERE id = $1")
++            .bind(self.plan)
++            .fetch_one(&self.db)
++            .await
++            .unwrap()
++    }
++}
++
++macro_rules! harness {
++    () => {
++        match Harness::new().await {
++            Some(h) => h,
++            None => return,
++        }
++    };
++}
++
++fn statuses(execution: &Execution) -> Vec<&str> {
++    execution.assets.iter().map(|a| a.status.as_str()).collect()
++}
++
++#[tokio::test]
++async fn nothing_is_submitted_unless_conditions_are_met() {
++    let h = harness!();
++    let recent = "UPDATE plans SET last_ping = EXTRACT(EPOCH FROM NOW())::bigint WHERE id = $1";
++    for (change, undo) in [
++        (recent, "UPDATE plans SET last_ping = 0 WHERE id = $1"),
++        (
++            "UPDATE plans SET is_paused = true WHERE id = $1",
++            "UPDATE plans SET is_paused = false WHERE id = $1",
++        ),
++        (
++            "UPDATE plans SET is_active = false WHERE id = $1",
++            "UPDATE plans SET is_active = true WHERE id = $1",
++        ),
++    ] {
++        h.sql(change).await;
++        assert!(
++            matches!(h.execute().await, Err(ExecutionError::NotEligible(_))),
++            "{change}"
++        );
++        h.sql(undo).await;
++    }
++    h.chain().beneficiaries = vec![(6_000, false)];
++    assert!(matches!(
++        h.execute().await,
++        Err(ExecutionError::NotEligible(_))
++    ));
++    h.chain().unreadable = true;
++    assert!(matches!(h.execute().await, Err(ExecutionError::Chain(_))));
++    assert!(h.chain().sent.is_empty());
++    assert_eq!(h.plan_status().await, "ACTIVE");
++}
++
++#[tokio::test]
++async fn guardian_approvals_allow_execution_before_the_deadline() {
++    let h = harness!();
++    h.sql("UPDATE plans SET last_ping = EXTRACT(EPOCH FROM NOW())::bigint WHERE id = $1")
++        .await;
++    for byte in [8u8, 9] {
++        assert!(matches!(
++            h.execute().await,
++            Err(ExecutionError::NotEligible(_))
++        ));
++        sqlx::query(
++            "INSERT INTO guardian_signatures (plan_id, guardian_address, signature, message) \
++             VALUES ($1, $2, 'sig', 'msg')",
++        )
++        .bind(h.plan)
++        .bind(stellar_strkey::ed25519::PublicKey([byte; 32]).to_string())
++        .execute(&h.db)
++        .await
++        .unwrap();
++    }
++    assert_eq!(h.execute().await.unwrap().status, "AWAITING_CLAIMS");
++    assert_eq!(h.chain().sent, ["guardian_emergency_trigger"]);
++}
++
++#[tokio::test]
++async fn duplicate_requests_submit_once() {
++    let h = harness!();
++    let (a, b) = tokio::join!(h.execute(), h.execute());
++    assert!(a.is_ok() || b.is_ok());
++    for result in [a, b] {
++        assert!(matches!(result, Ok(_) | Err(ExecutionError::InProgress)));
++    }
++    h.execute().await.unwrap();
++    assert_eq!(h.chain().sent.len(), 1);
++    assert_eq!(h.plan_status().await, "TRIGGERED");
++}
++
++#[tokio::test]
++async fn a_claim_held_by_the_watchdog_is_respected() {
++    let h = harness!();
++    h.sql("UPDATE plans SET status = 'TRIGGERING', trigger_started_at = NOW() WHERE id = $1")
++        .await;
++    assert!(matches!(h.execute().await, Err(ExecutionError::InProgress)));
++    assert!(h.chain().sent.is_empty());
++}
++
++#[tokio::test]
++async fn a_pending_transaction_is_not_resubmitted_until_it_expires() {
++    let h = harness!();
++    h.chain().network = Network::Pending;
++    let first = h.execute().await.unwrap();
++    assert_eq!(first.status, "SUBMITTED");
++    assert!(first.tx_hash.is_some());
++    assert_eq!(h.execute().await.unwrap().status, "SUBMITTED");
++    assert_eq!(h.chain().sent.len(), 1);
++
++    h.sql("UPDATE succession_executions SET submitted_at = NOW() - INTERVAL '1 hour' WHERE plan_id = $1")
++        .await;
++    assert_eq!(h.execute().await.unwrap().status, "SUBMITTED");
++    assert_eq!(h.chain().sent.len(), 2);
++
++    h.chain().triggered = true;
++    assert_eq!(h.reconcile().await.status, "AWAITING_CLAIMS");
++}
++
++#[tokio::test]
++async fn a_lost_response_is_resolved_from_the_chain() {
++    let h = harness!();
++    h.chain().network = Network::LosesResponse;
++    let result = h.execute().await.unwrap();
++    assert_eq!(result.status, "AWAITING_CLAIMS");
++    assert_eq!(result.last_error, None);
++    assert_eq!(h.chain().sent.len(), 1);
++}
++
++#[tokio::test]
++async fn transient_errors_are_retried_and_a_later_request_can_recover() {
++    let h = harness!();
++    h.chain().network = Network::Down;
++    let failed = h.execute().await.unwrap();
++    assert_eq!(failed.status, "TRIGGER_FAILED");
++    assert_eq!(failed.attempts, 3);
++    assert_eq!(h.plan_status().await, "TRIGGER_FAILED");
++
++    h.chain().network = Network::Applies;
++    let recovered = h.execute().await.unwrap();
++    assert_eq!(recovered.status, "AWAITING_CLAIMS");
++    assert_eq!(recovered.attempts, 4);
++}
++
++#[tokio::test]
++async fn an_on_chain_failure_is_not_reported_as_triggered() {
++    let h = harness!();
++    h.chain().network = Network::Fails;
++    let result = h.execute().await.unwrap();
++    assert_eq!(result.status, "TRIGGER_FAILED");
++    assert!(result.assets.is_empty());
++    assert_eq!(result.confirmed_at, None);
++}
++
++#[tokio::test]
++async fn each_asset_follows_contract_state() {
++    let h = harness!();
++    h.chain().basket_balance = Some(500);
++    let start = h.execute().await.unwrap();
++    assert_eq!(statuses(&start), ["PENDING", "PENDING", "PENDING"]);
++
++    h.chain().beneficiaries[0].1 = true;
++    let partial = h.reconcile().await;
++    assert_eq!(partial.status, "AWAITING_CLAIMS");
++    assert_eq!(
++        partial
++            .assets
++            .iter()
++            .filter(|a| a.status == "COMPLETED")
++            .count(),
++        1
++    );
++
++    h.chain().beneficiaries[1].1 = true;
++    assert_eq!(
++        h.reconcile().await.status,
++        "AWAITING_CLAIMS",
++        "basket still held"
++    );
++    h.chain().basket_balance = Some(0);
++    let done = h.reconcile().await;
++    assert_eq!(done.status, "COMPLETED");
++    assert_eq!(statuses(&done), ["COMPLETED", "COMPLETED", "COMPLETED"]);
++}
++
++#[tokio::test]
++async fn a_failed_payout_stays_distinct_from_completed_transfers() {
++    let h = harness!();
++    h.execute().await.unwrap();
++    h.chain().beneficiaries = vec![(6_000, true), (4_000, true)];
++    h.sql(
++        "INSERT INTO payouts (plan_id, beneficiary_address, amount, payout_type, status, failure_reason) \
++         VALUES ($1, 'G', 400, 'fiat', 'failed', 'bank rejected')",
++    )
++    .await;
++    let result = h.reconcile().await;
++    assert_eq!(result.status, "PARTIALLY_FAILED");
++    assert_eq!(statuses(&result), ["COMPLETED", "COMPLETED", "FAILED"]);
++    assert_eq!(
++        result.assets[2].failure_reason.as_deref(),
++        Some("bank rejected")
++    );
++
++    // A retried payout that is only `processing` keeps the execution open.
++    h.sql("UPDATE payouts SET status = 'processing' WHERE plan_id = $1")
++        .await;
++    assert_eq!(h.reconcile().await.status, "AWAITING_CLAIMS");
++}
