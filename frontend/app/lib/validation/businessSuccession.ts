@@ -208,6 +208,18 @@ export function validateBusinessRegistration(
   return toResult(errors);
 }
 
+/** An unfinished profile only needs a name, but what is filled in must be valid. */
+export function validateBusinessDraft(draft: BusinessRegistrationDraft): ValidationResult {
+  const { errors } = validateBusinessRegistration(draft);
+  return toResult(
+    Object.fromEntries(
+      Object.entries(errors).filter(
+        ([key]) => key === "name" || draft[key as keyof BusinessRegistrationDraft].trim(),
+      ),
+    ),
+  );
+}
+
 export function validateBusinessAsset(draft: BusinessAssetDraft): ValidationResult {
   const errors: Errors = {};
 

@@ -8,6 +8,7 @@ import {
   X,
   Menu,
   LayoutDashboard,
+  Building2,
   FileText,
   PlusCircle,
   HandCoins,
@@ -22,6 +23,7 @@ import { formatAddress } from "@/util/address";
 const ownerNavItems = [
   { label: "Overview", href: "/asset-owner", icon: LayoutDashboard },
   { label: "My Plans", href: "/asset-owner/plans", icon: FileText },
+  { label: "Business Succession", href: "/asset-owner/business-succession", icon: Building2 },
   { label: "Create Plan", href: "/asset-owner/plans/create", icon: PlusCircle },
   { label: "Claim Plan", href: "/asset-owner/plans/claim", icon: HandCoins },
   { label: "Proof of Life", href: "/asset-owner/ping", icon: Zap },

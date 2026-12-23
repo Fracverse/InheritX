@@ -152,6 +152,7 @@ fn app(db: sqlx::PgPool) -> Router {
         )),
         db_pool: db,
         read_pool: None,
+        lending: None,
         kyc_webhook_secret: None,
         kyc_max_resubmit_attempts: 3,
         apy_config: inheritx_backend::yield_calculator::ApyConfig::default(),

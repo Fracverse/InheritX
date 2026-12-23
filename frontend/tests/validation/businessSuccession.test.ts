@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   validateAllocations,
   validateBusinessAsset,
+  validateBusinessDraft,
   validateBusinessRegistration,
   validateSuccessors,
   validateTriggerSettings,
@@ -103,6 +104,27 @@ describe("validateBusinessRegistration", () => {
   it("accepts an https website", () => {
     const website = "https://www.example.com/about";
     expect(validateBusinessRegistration({ ...business, website }).isValid).toBe(true);
+  });
+});
+
+describe("validateBusinessDraft", () => {
+  const blank = Object.fromEntries(
+    Object.keys(business).map((key) => [key, ""]),
+  ) as unknown as BusinessRegistrationDraft;
+
+  it("only needs a name", () => {
+    expect(validateBusinessDraft({ ...blank, name: "Acme" }).isValid).toBe(true);
+    expect(Object.keys(validateBusinessDraft(blank).errors)).toEqual(["name"]);
+  });
+
+  it("still checks what has been filled in", () => {
+    const { errors } = validateBusinessDraft({
+      ...blank,
+      name: "Acme",
+      website: "acme",
+      registrationNumber: "#1",
+    });
+    expect(Object.keys(errors).sort()).toEqual(["registrationNumber", "website"]);
   });
 });
 

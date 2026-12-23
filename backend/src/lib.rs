@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod business_access;
 pub mod business_assets;
+pub mod business_overview;
 pub mod business_succession;
 pub mod cache;
 pub mod compliance;

@@ -142,6 +142,18 @@ pub struct InvocationOutcome {
     pub return_value: Option<ScVal>,
 }
 
+/// What Soroban RPC currently knows about a submitted transaction.
+#[derive(Debug, Clone)]
+pub enum TransactionLookup {
+    Succeeded(InvocationOutcome),
+    Failed(String),
+    /// Not (or no longer) known. `oldest_ledger_close_time` is the unix time
+    /// the RPC's history starts at, before which absence proves nothing.
+    NotFound {
+        oldest_ledger_close_time: Option<i64>,
+    },
+}
+
 /// Thin client for submitting already-validated, signed transaction XDR to
 /// a Stellar Horizon instance, and — when a [`SorobanConfig`] is supplied —
 /// for building, signing and submitting Soroban contract invocations.
@@ -592,6 +604,59 @@ impl StellarSubmitClient {
             .ok_or_else(|| StellarSubmitError::Simulation("no return value".into()))
     }
 
+    /// Hash (hex) identifying a client-signed envelope on the configured network.
+    pub fn signed_transaction_hash(
+        &self,
+        envelope: &TransactionEnvelope,
+    ) -> Result<String, StellarSubmitError> {
+        envelope
+            .hash(self.soroban()?.network_id.0)
+            .map(hex::encode)
+            .map_err(|e| StellarSubmitError::Xdr(e.to_string()))
+    }
+
+    /// Simulates a client-signed invocation exactly as it would be submitted
+    /// and returns the contract's result. Contract errors surface here with
+    /// their code; Horizon and `sendTransaction` only report a generic failure.
+    pub async fn simulate_signed(
+        &self,
+        envelope: &TransactionEnvelope,
+    ) -> Result<ScVal, StellarSubmitError> {
+        self.simulate_envelope(self.soroban()?, envelope)
+            .await?
+            .return_value
+            .ok_or_else(|| StellarSubmitError::Simulation("no return value".into()))
+    }
+
+    /// Relays a client-signed envelope. Returns once the network has accepted
+    /// it for inclusion, not once it is in a ledger.
+    pub async fn send_signed(
+        &self,
+        envelope: &TransactionEnvelope,
+        tx_hash: &str,
+    ) -> Result<(), StellarSubmitError> {
+        let xdr = envelope
+            .to_xdr_base64(Limits::none())
+            .map_err(|e| StellarSubmitError::Xdr(e.to_string()))?;
+        self.send_transaction(self.soroban()?, &xdr, tx_hash).await
+    }
+
+    /// Waits until `tx_hash` is included in a ledger, or times out.
+    pub async fn await_signed(
+        &self,
+        tx_hash: &str,
+    ) -> Result<InvocationOutcome, StellarSubmitError> {
+        self.await_transaction(self.soroban()?, tx_hash).await
+    }
+
+    /// Looks a transaction up once, without waiting for it.
+    pub async fn lookup_transaction(
+        &self,
+        tx_hash: &str,
+    ) -> Result<TransactionLookup, StellarSubmitError> {
+        self.get_transaction(self.soroban()?, tx_hash).await
+    }
+
     fn soroban(&self) -> Result<&SorobanContext, StellarSubmitError> {
         self.soroban
             .as_deref()
@@ -693,6 +758,18 @@ impl StellarSubmitClient {
         ctx: &SorobanContext,
         transaction: &Transaction,
     ) -> Result<Simulation, StellarSubmitError> {
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: transaction.clone(),
+            signatures: VecM::default(),
+        });
+        self.simulate_envelope(ctx, &envelope).await
+    }
+
+    async fn simulate_envelope(
+        &self,
+        ctx: &SorobanContext,
+        envelope: &TransactionEnvelope,
+    ) -> Result<Simulation, StellarSubmitError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct SimulateResponse {
@@ -708,10 +785,6 @@ impl StellarSubmitClient {
             xdr: Option<String>,
         }
 
-        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx: transaction.clone(),
-            signatures: VecM::default(),
-        });
         let xdr = envelope
             .to_xdr_base64(Limits::none())
             .map_err(|e| StellarSubmitError::Xdr(e.to_string()))?;
@@ -827,53 +900,19 @@ impl StellarSubmitClient {
         ctx: &SorobanContext,
         tx_hash: &str,
     ) -> Result<InvocationOutcome, StellarSubmitError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct GetTransactionResponse {
-            status: String,
-            result_meta_xdr: Option<String>,
-            result_xdr: Option<String>,
-        }
-
         let deadline = tokio::time::Instant::now() + ctx.config.poll_timeout;
 
         loop {
-            let response: GetTransactionResponse = self
-                .rpc(ctx, "getTransaction", json!({ "hash": tx_hash }))
-                .await?;
-
-            match response.status.as_str() {
-                "SUCCESS" => {
-                    let (events, return_value) = match response.result_meta_xdr.as_deref() {
-                        Some(meta) => {
-                            let meta =
-                                TransactionMeta::from_xdr_base64(meta.trim(), Limits::none())
-                                    .map_err(|e| {
-                                        StellarSubmitError::Xdr(format!("resultMetaXdr: {e}"))
-                                    })?;
-                            (contract_events(&meta), return_value(&meta))
-                        }
-                        None => {
-                            debug!(tx_hash, "transaction succeeded without result meta");
-                            (Vec::new(), None)
-                        }
-                    };
-
-                    return Ok(InvocationOutcome {
-                        tx_hash: tx_hash.to_string(),
-                        events,
-                        return_value,
-                    });
-                }
-                "FAILED" => {
+            match self.get_transaction(ctx, tx_hash).await? {
+                TransactionLookup::Succeeded(outcome) => return Ok(outcome),
+                TransactionLookup::Failed(detail) => {
                     return Err(StellarSubmitError::TransactionFailed {
                         hash: tx_hash.to_string(),
-                        detail: response.result_xdr.unwrap_or_else(|| "unknown".to_string()),
+                        detail,
                     })
                 }
-                // NOT_FOUND simply means the transaction has not been included
-                // in a ledger yet.
-                _ => {
+                // Not included in a ledger yet.
+                TransactionLookup::NotFound { .. } => {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(StellarSubmitError::Timeout {
                             hash: tx_hash.to_string(),
@@ -882,6 +921,58 @@ impl StellarSubmitClient {
                     tokio::time::sleep(ctx.config.poll_interval).await;
                 }
             }
+        }
+    }
+
+    async fn get_transaction(
+        &self,
+        ctx: &SorobanContext,
+        tx_hash: &str,
+    ) -> Result<TransactionLookup, StellarSubmitError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GetTransactionResponse {
+            status: String,
+            result_meta_xdr: Option<String>,
+            result_xdr: Option<String>,
+            /// A number or a decimal string, depending on the RPC version.
+            oldest_ledger_close_time: Option<Value>,
+        }
+
+        let response: GetTransactionResponse = self
+            .rpc(ctx, "getTransaction", json!({ "hash": tx_hash }))
+            .await?;
+
+        match response.status.as_str() {
+            "SUCCESS" => {
+                let (events, return_value) = match response.result_meta_xdr.as_deref() {
+                    Some(meta) => {
+                        let meta = TransactionMeta::from_xdr_base64(meta.trim(), Limits::none())
+                            .map_err(|e| StellarSubmitError::Xdr(format!("resultMetaXdr: {e}")))?;
+                        (contract_events(&meta), return_value(&meta))
+                    }
+                    None => {
+                        debug!(tx_hash, "transaction succeeded without result meta");
+                        (Vec::new(), None)
+                    }
+                };
+
+                Ok(TransactionLookup::Succeeded(InvocationOutcome {
+                    tx_hash: tx_hash.to_string(),
+                    events,
+                    return_value,
+                }))
+            }
+            "FAILED" => Ok(TransactionLookup::Failed(
+                response.result_xdr.unwrap_or_else(|| "unknown".to_string()),
+            )),
+            _ => Ok(TransactionLookup::NotFound {
+                oldest_ledger_close_time: response.oldest_ledger_close_time.and_then(|value| {
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                }),
+            }),
         }
     }
 }
