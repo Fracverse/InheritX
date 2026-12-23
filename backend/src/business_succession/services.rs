@@ -417,6 +417,243 @@ impl ExecutionTrackingService {
         tx.commit().await?;
         Ok(record)
     }
+
+    /// Lists all transactions for a succession plan, ordered by created_at DESC.
+    pub async fn list_transactions_for_plan(
+        &self,
+        business_id: Uuid,
+        plan_id: Uuid,
+    ) -> Result<Vec<SuccessionTransactionRecord>, ServiceError> {
+        let transactions = sqlx::query_as::<_, SuccessionTransactionRecord>(
+            r#"
+            SELECT id, business_id, plan_id, idempotency_key,
+                   operation as "operation: SorobanOperation",
+                   contract_id, tx_hash,
+                   status as "status: TxLifecycleStatus",
+                   attempts, last_error, submitted_at, confirmed_at,
+                   created_at, updated_at
+            FROM business_succession_transactions
+            WHERE business_id = $1 AND plan_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(business_id)
+        .bind(plan_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(transactions)
+    }
+
+    /// Lists all transactions for a business, ordered by created_at DESC.
+    pub async fn list_transactions_for_business(
+        &self,
+        business_id: Uuid,
+        limit: Option<i64>,
+    ) -> Result<Vec<SuccessionTransactionRecord>, ServiceError> {
+        let limit = limit.unwrap_or(100).min(1000); // Max 1000 records
+
+        let transactions = sqlx::query_as::<_, SuccessionTransactionRecord>(
+            r#"
+            SELECT id, business_id, plan_id, idempotency_key,
+                   operation as "operation: SorobanOperation",
+                   contract_id, tx_hash,
+                   status as "status: TxLifecycleStatus",
+                   attempts, last_error, submitted_at, confirmed_at,
+                   created_at, updated_at
+            FROM business_succession_transactions
+            WHERE business_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(business_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(transactions)
+    }
+
+    /// Gets a single transaction by ID with business authorization check.
+    pub async fn get_transaction(
+        &self,
+        business_id: Uuid,
+        transaction_id: Uuid,
+    ) -> Result<SuccessionTransactionRecord, ServiceError> {
+        let transaction = sqlx::query_as::<_, SuccessionTransactionRecord>(
+            r#"
+            SELECT id, business_id, plan_id, idempotency_key,
+                   operation as "operation: SorobanOperation",
+                   contract_id, tx_hash,
+                   status as "status: TxLifecycleStatus",
+                   attempts, last_error, submitted_at, confirmed_at,
+                   created_at, updated_at
+            FROM business_succession_transactions
+            WHERE id = $1 AND business_id = $2
+            "#,
+        )
+        .bind(transaction_id)
+        .bind(business_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(ServiceError::NotFound("transaction not found"))?;
+
+        Ok(transaction)
+    }
+
+    /// Lists transactions needing reconciliation (submitted, timed_out, or old prepared/simulated).
+    /// Used by background reconciliation worker.
+    pub async fn list_pending_transactions(
+        &self,
+        max_age_minutes: i32,
+        limit: i64,
+    ) -> Result<Vec<SuccessionTransactionRecord>, ServiceError> {
+        let transactions = sqlx::query_as::<_, SuccessionTransactionRecord>(
+            r#"
+            SELECT id, business_id, plan_id, idempotency_key,
+                   operation as "operation: SorobanOperation",
+                   contract_id, tx_hash,
+                   status as "status: TxLifecycleStatus",
+                   attempts, last_error, submitted_at, confirmed_at,
+                   created_at, updated_at
+            FROM business_succession_transactions
+            WHERE status IN ('submitted', 'timed_out')
+               OR (status IN ('prepared', 'simulated') AND updated_at < NOW() - INTERVAL '1 minute' * $1)
+            ORDER BY updated_at ASC
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .bind(max_age_minutes)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(transactions)
+    }
+
+    /// Reconciles transaction status by polling Stellar RPC.
+    /// Returns updated transaction record if status changed.
+    pub async fn reconcile_transaction_status(
+        &self,
+        transaction_id: Uuid,
+    ) -> Result<SuccessionTransactionRecord, ServiceError> {
+        let record = sqlx::query_as::<_, SuccessionTransactionRecord>(
+            r#"
+            SELECT id, business_id, plan_id, idempotency_key,
+                   operation as "operation: SorobanOperation",
+                   contract_id, tx_hash,
+                   status as "status: TxLifecycleStatus",
+                   attempts, last_error, submitted_at, confirmed_at,
+                   created_at, updated_at
+            FROM business_succession_transactions
+            WHERE id = $1
+            "#,
+        )
+        .bind(transaction_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        // Only reconcile transactions that have a tx_hash
+        let tx_hash = match record.tx_hash.as_ref() {
+            Some(hash) => hash,
+            None => {
+                // No tx_hash yet, cannot reconcile
+                return Ok(record);
+            }
+        };
+
+        // Poll Stellar RPC for transaction status
+        match self.soroban.poll_transaction_status(tx_hash).await {
+            Ok(confirmed) if confirmed => {
+                // Transaction confirmed on-chain
+                sqlx::query!(
+                    r#"
+                    UPDATE business_succession_transactions
+                    SET status = $2,
+                        confirmed_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1 AND status != 'confirmed'
+                    "#,
+                    transaction_id,
+                    TxLifecycleStatus::Confirmed.as_str(),
+                )
+                .execute(&self.pool)
+                .await?;
+
+                // Record domain event
+                let mut tx_db = self.pool.begin().await?;
+                let event = DomainEvent::new(
+                    record.business_id,
+                    "business_succession_transaction",
+                    record.id,
+                    DomainEventType::ContractTxConfirmed,
+                    "reconciliation_worker",
+                    json!({
+                        "transaction_id": record.id,
+                        "tx_hash": tx_hash,
+                        "operation": record.operation.as_str(),
+                    }),
+                );
+                record_event_in_tx(&mut tx_db, &event).await?;
+                tx_db.commit().await?;
+
+                // Fetch updated record
+                self.get_transaction(record.business_id, transaction_id)
+                    .await
+            }
+            Ok(false) => {
+                // Still pending, check if timeout threshold exceeded
+                if let Some(submitted_at) = record.submitted_at {
+                    let elapsed = chrono::Utc::now() - submitted_at;
+                    if elapsed.num_minutes() > 10 {
+                        // Mark as timed_out after 10 minutes
+                        sqlx::query!(
+                            r#"
+                            UPDATE business_succession_transactions
+                            SET status = $2,
+                                last_error = 'transaction did not confirm within timeout threshold',
+                                updated_at = NOW()
+                            WHERE id = $1 AND status = 'submitted'
+                            "#,
+                            transaction_id,
+                            TxLifecycleStatus::TimedOut.as_str(),
+                        )
+                        .execute(&self.pool)
+                        .await?;
+
+                        return self
+                            .get_transaction(record.business_id, transaction_id)
+                            .await;
+                    }
+                }
+                // Still pending, return current record
+                Ok(record)
+            }
+            Err(e) => {
+                // Network or RPC error, do not mark as failed (may recover)
+                sqlx::query!(
+                    r#"
+                    UPDATE business_succession_transactions
+                    SET last_error = $2,
+                        attempts = attempts + 1,
+                        updated_at = NOW()
+                    WHERE id = $1
+                    "#,
+                    transaction_id,
+                    e.to_string(),
+                )
+                .execute(&self.pool)
+                .await?;
+
+                Err(ServiceError::Conflict(format!(
+                    "reconciliation failed: {}",
+                    e
+                )))
+            }
+        }
+    }
 }
 
 // ── Succession Plan Service ──────────────────────────────────────────────────
@@ -585,6 +822,7 @@ pub struct BusinessSuccessionService {
     pub plans: SuccessionPlanService,
     pub approvals: ApprovalService,
     pub execution: ExecutionTrackingService,
+    pub receipts: crate::business_succession::receipts::TransferReceiptService,
 }
 
 impl BusinessSuccessionService {
@@ -595,7 +833,8 @@ impl BusinessSuccessionService {
             successors: SuccessorService::new(pool.clone()),
             plans: SuccessionPlanService::new(pool.clone()),
             approvals: ApprovalService::new(pool.clone()),
-            execution: ExecutionTrackingService::new(pool, stellar_submit),
+            execution: ExecutionTrackingService::new(pool.clone(), stellar_submit),
+            receipts: crate::business_succession::receipts::TransferReceiptService::new(pool),
         }
     }
 

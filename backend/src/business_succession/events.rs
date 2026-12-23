@@ -35,6 +35,7 @@ pub enum DomainEventType {
     ContractTxFailed,
     ExecutionCompleted,
     PlanCancelled,
+    TransferReceiptGenerated,
 }
 
 impl DomainEventType {
@@ -58,6 +59,7 @@ impl DomainEventType {
             Self::ContractTxFailed => "succession.contract_tx_failed",
             Self::ExecutionCompleted => "succession.execution_completed",
             Self::PlanCancelled => "succession.plan_cancelled",
+            Self::TransferReceiptGenerated => "succession.transfer_receipt_generated",
         }
     }
 }
