@@ -1,9 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
-import { StrKey } from "@stellar/stellar-sdk";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWallet } from "@/context/WalletContext";
+import type { BusinessAsset } from "@/app/lib/api/businessAssets";
+import { ApiError } from "@/app/lib/api/client";
+import { sendSigned } from "@/app/lib/api/walletSignature";
+import {
+  AssetSelection,
+  unavailableSelections,
+} from "@/components/business-succession/AssetSelection";
+import { PlanReview } from "@/components/business-succession/PlanReview";
+import { SubmittedPlan } from "@/components/business-succession/SubmittedPlan";
+import {
+  SuccessorForm,
+  validateDraftSuccessors,
+} from "@/components/business-succession/SuccessorForm";
 
 type Successor = {
   id: string;
@@ -21,7 +32,6 @@ type AssetAllocation = {
 type Asset = {
   id: string;
   name: string;
-  can_remove?: boolean;
   quantity?: number;
 };
 type Draft = {
@@ -94,46 +104,47 @@ function validConditions(draft: Draft) {
   );
 }
 
+const errorText = (error: unknown) =>
+  error instanceof Error && error.message
+    ? error.message
+    : "Something went wrong. Try again.";
+
 export default function BusinessPlanWizardPage() {
-  const router = useRouter();
+  const { address } = useWallet();
+  // Remounts for another wallet, whose businesses and drafts are different.
+  return <BusinessPlanWizard key={address} />;
+}
+
+function BusinessPlanWizard() {
   const { address, signMessage } = useWallet();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
   const [businesses, setBusinesses] = useState<
     Array<{ id: string; name: string }>
   >([]);
-  const [assets, setAssets] = useState<Asset[]>([]);
+  const [assets, setAssets] = useState<BusinessAsset[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [submitted, setSubmitted] = useState<{
+    id: string;
+    successors: Successor[];
+  } | null>(null);
+  const latestLoad = useRef(0);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const update = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
 
+  const signer = useMemo(
+    () => (address ? { address, signMessage } : null),
+    [address, signMessage],
+  );
   const signedRequest = useCallback(
     async (path: string, method: string, value?: unknown) => {
-      if (!address) throw new Error("Connect the business owner wallet first.");
-      const timestamp = Math.floor(Date.now() / 1000);
-      const body = value === undefined ? "" : JSON.stringify(value);
-      const signed = await signMessage(`${timestamp}.${body}`);
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL ?? ""}${path}`,
-        {
-          method,
-          headers: {
-            "Content-Type": "application/json",
-            "X-Public-Key": Array.from(
-              StrKey.decodeEd25519PublicKey(address),
-              (b) => b.toString(16).padStart(2, "0"),
-            ).join(""),
-            "X-Timestamp": String(timestamp),
-            "X-Signature": signed,
-          },
-          ...(value === undefined ? {} : { body }),
-        },
-      );
-      if (!response.ok) throw new Error(`Request failed (${response.status})`);
-      return response.status === 204 ? null : response.json();
+      if (!signer) throw new Error("Connect the business owner wallet first.");
+      return sendSigned(signer, path, method, value);
     },
-    [address, signMessage],
+    [signer],
   );
 
   useEffect(() => {
@@ -143,27 +154,55 @@ export default function BusinessPlanWizardPage() {
       .then((result) => {
         if (live)
           setBusinesses(
-            (result?.businesses ?? []).map(
-              (b: { id: string; name: string }) => ({ id: b.id, name: b.name }),
-            ),
+            (result?.businesses ?? [])
+              // Only the owner may save or submit a plan.
+              .filter(
+                (b: { your_role?: string }) =>
+                  !b.your_role || b.your_role === "owner",
+              )
+              .map((b: { id: string; name: string }) => ({
+                id: b.id,
+                name: b.name,
+              })),
           );
       })
-      .catch((error) => setMessage(error.message));
+      .catch((error) => {
+        if (live) setMessage(errorText(error));
+      });
     return () => {
       live = false;
     };
   }, [address, signedRequest]);
 
-  useEffect(() => {
-    if (!draft.businessId) return;
-    let live = true;
-    void signedRequest(
-      `/api/businesses/${draft.businessId}/succession-draft`,
-      "GET",
-    )
-      .then((saved) => {
-        if (!live || !saved) return;
-        const successors = (saved.successors ?? empty.successors).map(
+  // Requests run one at a time because each needs its own wallet signature.
+  async function loadBusiness(businessId: string) {
+    const load = ++latestLoad.current;
+    setAssets([]);
+    setLoadError("");
+    setMessage("");
+    if (!businessId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const result = await signedRequest(
+        `/api/businesses/${businessId}/assets`,
+        "GET",
+      );
+      if (load !== latestLoad.current) return;
+      setAssets(result?.data ?? []);
+      const saved = await signedRequest(
+        `/api/businesses/${businessId}/succession-draft`,
+        "GET",
+      ).catch((error) => {
+        if (error instanceof ApiError && error.statusCode === 404) return null;
+        throw error;
+      });
+      if (load !== latestLoad.current) return;
+      if (Array.isArray(saved?.successors)) {
+        // A draft is stored as sent, so older or partial ones can lack fields.
+        const successors = saved.successors.map(
           (successor: Partial<Successor>, index: number) => ({
             ...makeSuccessor(
               Number(successor.allocation ?? (index === 0 ? 100 : 0)),
@@ -175,28 +214,29 @@ export default function BusinessPlanWizardPage() {
         setDraft({
           ...empty,
           ...saved,
+          businessId,
           successors,
+          assets: Array.isArray(saved.assets) ? saved.assets : [],
           assetAllocations: saved.assetAllocations ?? {},
         });
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [draft.businessId, signedRequest]);
-
-  useEffect(() => {
-    if (!draft.businessId || !address) return;
-    let live = true;
-    void signedRequest(`/api/businesses/${draft.businessId}/assets`, "GET")
-      .then((result) => {
-        if (live) setAssets(result?.assets ?? []);
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [draft.businessId, address, signedRequest]);
+        setMessage("Your saved draft was loaded.");
+      }
+    } catch (error) {
+      if (load === latestLoad.current) setLoadError(errorText(error));
+    } finally {
+      if (load === latestLoad.current) setLoading(false);
+    }
+  }
+  function selectBusiness(businessId: string) {
+    // Assets belong to one business, so a selection never carries over.
+    setDraft((current) => ({
+      ...current,
+      businessId,
+      assets: [],
+      assetAllocations: {},
+    }));
+    void loadBusiness(businessId);
+  }
 
   const allocationTotal = useMemo(
     () =>
@@ -206,18 +246,26 @@ export default function BusinessPlanWizardPage() {
       ),
     [draft.successors],
   );
-  const selectedAssets = assets.filter((asset) =>
+  const chosenAssets = assets.filter((asset) =>
     draft.assets.includes(asset.id),
   );
-  const assetAllocationState = (asset: Asset) => {
+  const selectedAssets: Asset[] = chosenAssets.map((asset) => ({
+    id: asset.id,
+    name: asset.name,
+    // The API sends quantities as decimal strings.
+    quantity: asset.quantity ? Number(asset.quantity) : undefined,
+  }));
+  /** Covers exactly the current successors, so a removed one keeps no share. */
+  const assetAllocationState = (asset: Asset): AssetAllocation => {
     const saved = draft.assetAllocations[asset.id];
-    if (saved) return saved;
     return {
-      mode: "percentage" as const,
+      mode: saved?.mode ?? "percentage",
       amounts: Object.fromEntries(
         draft.successors.map((successor) => [
           successor.id,
-          Number(successor.allocation || 0),
+          saved
+            ? Number(saved.amounts[successor.id] ?? 0)
+            : Number(successor.allocation || 0),
         ]),
       ),
     };
@@ -241,19 +289,37 @@ export default function BusinessPlanWizardPage() {
     return [];
   });
   const conditionsValid = validConditions(draft);
-  const successorDetailsValid =
-    draft.successors.length > 0 &&
-    draft.successors.every((s) => s.name.trim() && /.+@.+\..+/.test(s.email));
-  const canContinue =
-    step === 0
-      ? Boolean(draft.businessId)
-      : step === 2
-        ? successorDetailsValid
-        : step === 3
-          ? selectedAssets.length > 0 && allocationIssues.length === 0
-          : step === 4
-            ? conditionsValid
-            : true;
+  const defaultSplitIssue = !draft.successors.every(
+    ({ allocation }) =>
+      Number.isInteger(allocation) && allocation >= 1 && allocation <= 100,
+  )
+    ? "Give every successor a whole default percentage from 1 to 100."
+    : allocationTotal !== 100
+      ? "Default successor percentages must total 100%."
+      : null;
+  /** What still has to be fixed in each step, or null when it is complete. */
+  const stepIssues: (string | null)[] = [
+    draft.businessId ? null : "Select a business to continue.",
+    loading
+      ? "Loading assets and any saved draft…"
+      : loadError
+        ? "Load the business's assets to continue."
+        : unavailableSelections(assets, draft.assets).length > 0
+          ? "Remove the assets that are no longer available."
+          : draft.assets.length === 0
+            ? "Select at least one eligible asset."
+            : null,
+    validateDraftSuccessors(draft.successors).isValid
+      ? null
+      : "Complete a valid name, email and relationship for every successor, without duplicates.",
+    defaultSplitIssue ??
+      (allocationIssues.length > 0
+        ? "Correct the asset allocations to continue."
+        : null),
+    conditionsValid ? null : "Correct the succession conditions to continue.",
+  ];
+  const isComplete = stepIssues.every((issue) => issue === null);
+  const stepIssue = stepIssues[step] ?? null;
 
   function setAssetAllocation(
     asset: Asset,
@@ -276,45 +342,94 @@ export default function BusinessPlanWizardPage() {
 
   async function save() {
     if (!draft.businessId) return;
-    await signedRequest(
-      `/api/businesses/${draft.businessId}/succession-draft`,
-      "PUT",
-      draft,
-    );
-  }
-  async function submit() {
-    if (
-      !address ||
-      !draft.businessId ||
-      !successorDetailsValid ||
-      allocationTotal !== 100 ||
-      !conditionsValid ||
-      allocationIssues.length > 0
-    )
-      return;
     setBusy(true);
     setMessage("");
     try {
-      const plan = await signedRequest(
-        `/api/businesses/${draft.businessId}/succession-plans`,
-        "POST",
-        draft,
-      );
       await signedRequest(
         `/api/businesses/${draft.businessId}/succession-draft`,
-        "DELETE",
+        "PUT",
+        draft,
       );
-      setMessage(
-        `Plan submitted for review (${plan.id}). Submission does not transfer asset ownership.`,
-      );
+      setMessage("Draft saved.");
     } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : "Could not submit the plan.",
-      );
+      setMessage(`The draft was not saved. ${errorText(error)}`);
     } finally {
       setBusy(false);
     }
   }
+  async function submit() {
+    if (!isComplete) return;
+    setBusy(true);
+    setMessage("");
+    const successors = draft.successors.map((successor) => ({
+      ...successor,
+      name: successor.name.trim(),
+      email: successor.email.trim(),
+      wallet: successor.wallet.trim(),
+      relationship: successor.relationship.trim(),
+    }));
+    try {
+      const plan = await signedRequest(
+        `/api/businesses/${draft.businessId}/succession-plans`,
+        "POST",
+        {
+          ...draft,
+          successors,
+          assetAllocations: Object.fromEntries(
+            selectedAssets.map((asset) => [
+              asset.id,
+              assetAllocationState(asset),
+            ]),
+          ),
+        },
+      );
+      // The plan is stored: a leftover draft must not look like a failed submission.
+      await signedRequest(
+        `/api/businesses/${draft.businessId}/succession-draft`,
+        "DELETE",
+      ).catch(() => undefined);
+      setSubmitted({ id: plan.id, successors });
+    } catch (error) {
+      const rejected =
+        error instanceof ApiError
+          ? error.response?.ineligible_assets
+          : undefined;
+      if (Array.isArray(rejected)) {
+        // Show the backend's decision in the asset step, where it can be fixed.
+        setAssets((current) =>
+          current.map((asset) => {
+            const match = rejected.find(
+              (item: { id: string }) => item.id === asset.id,
+            );
+            return match
+              ? {
+                  ...asset,
+                  eligible_for_plan: false,
+                  ineligibility_reason: match.reason,
+                }
+              : asset;
+          }),
+        );
+        setStep(1);
+      }
+      setMessage(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (submitted && signer)
+    return (
+      <main className="mx-auto max-w-3xl space-y-6 p-6 text-slate-100">
+        <h1 className="text-3xl font-semibold">Succession plan submitted</h1>
+        <SubmittedPlan
+          businessId={draft.businessId}
+          planId={submitted.id}
+          successors={submitted.successors}
+          signer={signer}
+        />
+      </main>
+    );
 
   return (
     <main className="mx-auto max-w-3xl space-y-6 p-6 text-slate-100">
@@ -336,13 +451,16 @@ export default function BusinessPlanWizardPage() {
           </span>
         ))}
       </nav>
+      {!address && (
+        <p role="status">Connect the business owner wallet to continue.</p>
+      )}
       {step === 0 && (
         <label className="block">
           Registered business
           <select
             className="mt-2 w-full rounded bg-slate-900 p-3"
             value={draft.businessId}
-            onChange={(e) => update("businessId", e.target.value)}
+            onChange={(e) => selectBusiness(e.target.value)}
           >
             <option value="">Select a business</option>
             {businesses.map((b) => (
@@ -353,127 +471,33 @@ export default function BusinessPlanWizardPage() {
           </select>
         </label>
       )}
-      {step === 1 && (
-        <section>
-          <h2>Select eligible assets</h2>
-          {assets.length === 0 && (
-            <p>
-              No eligible business assets are available. Register and verify an
-              asset before continuing.
-            </p>
-          )}
-          {assets.map((asset) => (
-            <label key={asset.id} className="block p-3">
-              <input
-                type="checkbox"
-                disabled={asset.can_remove === false}
-                checked={draft.assets.includes(asset.id)}
-                onChange={(e) =>
-                  update(
-                    "assets",
-                    e.target.checked
-                      ? [...draft.assets, asset.id]
-                      : draft.assets.filter((id) => id !== asset.id),
-                  )
-                }
-              />{" "}
-              {asset.name}
-              {asset.quantity ? ` · ${asset.quantity} available` : ""}
-            </label>
-          ))}
-        </section>
-      )}
-      {step === 2 && (
-        <section>
-          <h2>Designated successors</h2>
-          {draft.successors.map((successor, index) => (
-            <div
-              key={successor.id}
-              className="grid gap-2 rounded border border-white/10 p-3"
+      {step === 1 &&
+        (loading ? (
+          <p>Loading assets and any saved draft…</p>
+        ) : loadError ? (
+          <p role="alert">
+            Could not load this business. {loadError}{" "}
+            <button
+              className="underline"
+              onClick={() => void loadBusiness(draft.businessId)}
             >
-              <input
-                aria-label={`Successor ${index + 1} name`}
-                placeholder="Full name"
-                value={successor.name}
-                onChange={(e) =>
-                  update(
-                    "successors",
-                    draft.successors.map((item) =>
-                      item.id === successor.id
-                        ? { ...item, name: e.target.value }
-                        : item,
-                    ),
-                  )
-                }
-              />
-              <input
-                aria-label={`Successor ${index + 1} email`}
-                placeholder="Email"
-                value={successor.email}
-                onChange={(e) =>
-                  update(
-                    "successors",
-                    draft.successors.map((item) =>
-                      item.id === successor.id
-                        ? { ...item, email: e.target.value }
-                        : item,
-                    ),
-                  )
-                }
-              />
-              <input
-                aria-label={`Successor ${index + 1} wallet`}
-                placeholder="Wallet address (optional)"
-                value={successor.wallet}
-                onChange={(e) =>
-                  update(
-                    "successors",
-                    draft.successors.map((item) =>
-                      item.id === successor.id
-                        ? { ...item, wallet: e.target.value }
-                        : item,
-                    ),
-                  )
-                }
-              />
-              <input
-                aria-label={`Successor ${index + 1} relationship`}
-                placeholder="Relationship"
-                value={successor.relationship}
-                onChange={(e) =>
-                  update(
-                    "successors",
-                    draft.successors.map((item) =>
-                      item.id === successor.id
-                        ? { ...item, relationship: e.target.value }
-                        : item,
-                    ),
-                  )
-                }
-              />
-              <button
-                type="button"
-                disabled={draft.successors.length < 2}
-                onClick={() =>
-                  update(
-                    "successors",
-                    draft.successors.filter((item) => item.id !== successor.id),
-                  )
-                }
-              >
-                Remove
-              </button>
-            </div>
-          ))}
-          <button
-            type="button"
-            onClick={() =>
-              update("successors", [...draft.successors, makeSuccessor(0)])
-            }
-          >
-            Add successor
-          </button>
-        </section>
+              Try again
+            </button>
+          </p>
+        ) : (
+          <AssetSelection
+            businessId={draft.businessId}
+            assets={assets}
+            selected={draft.assets}
+            onChange={(selected) => update("assets", selected)}
+          />
+        ))}
+      {step === 2 && (
+        <SuccessorForm
+          successors={draft.successors}
+          onChange={(successors) => update("successors", successors)}
+          createSuccessor={() => makeSuccessor(0)}
+        />
       )}
       {step === 3 && (
         <section className="space-y-4">
@@ -482,6 +506,35 @@ export default function BusinessPlanWizardPage() {
             Choose percentage splits or whole-unit quantities when an asset has
             a quantity. Every configured percentage split must total 100%.
           </p>
+          <fieldset className="space-y-2 rounded border border-white/10 p-3">
+            <legend className="px-2 font-medium">Default split</legend>
+            <p>Used for every asset without its own allocation.</p>
+            {draft.successors.map((successor) => (
+              <label key={successor.id} className="block">
+                {successor.name}{" "}
+                <input
+                  aria-label={`Default share for ${successor.name}`}
+                  type="number"
+                  min="1"
+                  max="100"
+                  step="1"
+                  value={successor.allocation}
+                  onChange={(event) =>
+                    update(
+                      "successors",
+                      draft.successors.map((item) =>
+                        item.id === successor.id
+                          ? { ...item, allocation: Number(event.target.value) }
+                          : item,
+                      ),
+                    )
+                  }
+                />{" "}
+                %
+              </label>
+            ))}
+            {defaultSplitIssue && <p role="alert">{defaultSplitIssue}</p>}
+          </fieldset>
           {selectedAssets.length === 0 && (
             <p role="alert">
               Select at least one asset before assigning successors.
@@ -658,10 +711,14 @@ export default function BusinessPlanWizardPage() {
       {step === 5 && (
         <section className="space-y-2">
           <h2>Review</h2>
-          <p>
-            Business: {businesses.find((b) => b.id === draft.businessId)?.name}
-          </p>
-          <p>Assets selected: {selectedAssets.length}</p>
+          <PlanReview
+            businessName={
+              businesses.find((b) => b.id === draft.businessId)?.name ?? ""
+            }
+            assets={chosenAssets}
+            successors={draft.successors}
+          />
+          <h3 className="font-medium">Allocations</h3>
           {selectedAssets.map((asset) => {
             const config = assetAllocationState(asset);
             const total = Object.values(config.amounts).reduce(
@@ -685,16 +742,6 @@ export default function BusinessPlanWizardPage() {
             );
           })}
           <p>
-            Successor default split:{" "}
-            {draft.successors
-              .map(
-                (successor) =>
-                  `${successor.name || successor.email} (${successor.allocation}%)`,
-              )
-              .join(", ")}
-            ; total {allocationTotal}%
-          </p>
-          <p>
             Condition: {draft.condition}; inactivity: {draft.inactivityDays}{" "}
             days; grace period: {draft.gracePeriodDays} days; scheduled date:{" "}
             {draft.scheduledDate || "none"}; guardian approvals:{" "}
@@ -705,8 +752,13 @@ export default function BusinessPlanWizardPage() {
               {issue}
             </p>
           ))}
-          {allocationTotal !== 100 && (
-            <p role="alert">Default successor percentages must total 100%.</p>
+          {stepIssues.map(
+            (issue) =>
+              issue && (
+                <p key={issue} role="alert">
+                  {issue}
+                </p>
+              ),
           )}
           <p>
             Submitting records the plan for review. It does not transfer asset
@@ -715,30 +767,31 @@ export default function BusinessPlanWizardPage() {
         </section>
       )}
       {message && <p role="status">{message}</p>}
+      {stepIssue && (
+        <p id="step-issue" className="text-sm text-white/70">
+          {stepIssue}
+        </p>
+      )}
       <footer className="flex justify-between">
         <button disabled={step === 0} onClick={() => setStep(step - 1)}>
           Back
         </button>
         <button
-          onClick={() => void save().then(() => setMessage("Draft saved."))}
+          disabled={busy || loading || !draft.businessId}
+          onClick={() => void save()}
         >
           Save draft
         </button>
         {step < 5 ? (
-          <button disabled={!canContinue} onClick={() => setStep(step + 1)}>
+          <button
+            disabled={stepIssue !== null}
+            aria-describedby={stepIssue ? "step-issue" : undefined}
+            onClick={() => setStep(step + 1)}
+          >
             Continue
           </button>
         ) : (
-          <button
-            disabled={
-              busy ||
-              allocationTotal !== 100 ||
-              allocationIssues.length > 0 ||
-              !conditionsValid ||
-              !successorDetailsValid
-            }
-            onClick={() => void submit()}
-          >
+          <button disabled={busy || !isComplete} onClick={() => void submit()}>
             {busy ? "Submitting…" : "Submit plan"}
           </button>
         )}
