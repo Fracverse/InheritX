@@ -33,6 +33,8 @@ use crate::auth::{
     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
 };
 use crate::business_assets;
+use crate::business_plan_activation;
+use crate::business_succession;
 use crate::cache::PlanCache;
 use crate::kyc_webhook::kyc_webhook_handler;
 #[cfg(feature = "metrics")]
@@ -597,9 +599,20 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/succession-invitations", get(list_recipient_invitations))
         .route("/api/succession-invitations/{token}", get(get_recipient_invitation))
         .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/allocations",
-            get(business_succession_rules::get_allocations)
-                .put(business_succession_rules::update_allocations),
+            "/api/businesses/{business_id}/succession-review",
+            get(business_plan_activation::review_draft),
+        )
+        .route(
+            "/api/business-succession-plans/{plan_id}",
+            get(business_plan_activation::get_plan),
+        )
+        .route(
+            "/api/business-succession-plans/{plan_id}/activate",
+            post(business_plan_activation::activate_plan),
+        )
+        .route(
+            "/api/business-succession-plans/{plan_id}/withdraw",
+            post(business_plan_activation::withdraw_plan),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))

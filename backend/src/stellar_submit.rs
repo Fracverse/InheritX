@@ -31,6 +31,10 @@ const TX_VALID_FOR_SECS: u64 = 300;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_POLL_TIMEOUT_SECS: u64 = 60;
 
+/// Longest a request waits for the RPC to see a transaction that a client
+/// already submitted. Kept below the client's own request timeout.
+const MAX_LOOKUP_WAIT: Duration = Duration::from_secs(15);
+
 /// Passphrase of the network the backend talks to by default.
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
@@ -142,16 +146,12 @@ pub struct InvocationOutcome {
     pub return_value: Option<ScVal>,
 }
 
-/// What Soroban RPC currently knows about a submitted transaction.
+/// A transaction that was included in a ledger and succeeded.
 #[derive(Debug, Clone)]
-pub enum TransactionLookup {
-    Succeeded(InvocationOutcome),
-    Failed(String),
-    /// Not (or no longer) known. `oldest_ledger_close_time` is the unix time
-    /// the RPC's history starts at, before which absence proves nothing.
-    NotFound {
-        oldest_ledger_close_time: Option<i64>,
-    },
+pub struct ConfirmedTransaction {
+    pub envelope: TransactionEnvelope,
+    /// Close time of its ledger (unix seconds), when the RPC reports it.
+    pub closed_at: Option<i64>,
 }
 
 /// Thin client for submitting already-validated, signed transaction XDR to
@@ -215,6 +215,13 @@ impl StellarSubmitClient {
     /// `C…` strkey of the configured inheritance contract, if any.
     pub fn contract_id(&self) -> Option<&str> {
         self.soroban.as_ref().map(|s| s.config.contract_id.as_str())
+    }
+
+    /// Passphrase of the network the configured contract is deployed on, if any.
+    pub fn network_passphrase(&self) -> Option<&str> {
+        self.soroban
+            .as_ref()
+            .map(|s| s.config.network_passphrase.as_str())
     }
 
     /// XDR contract id of the configured inheritance contract, if any. Used to
@@ -498,6 +505,60 @@ impl StellarSubmitClient {
             .simulate_contract("get_inheritance_trigger", vec![ScVal::U64(plan_id)])
             .await?;
         Ok(parse_outstanding_loaned(&return_value))
+    }
+
+    /// Fetches a transaction someone else submitted, once it has succeeded.
+    /// Waits briefly for one the RPC has not seen yet, then returns `None`; a
+    /// transaction that failed on-chain is an error.
+    pub async fn confirmed_transaction(
+        &self,
+        tx_hash: &str,
+    ) -> Result<Option<ConfirmedTransaction>, StellarSubmitError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GetTransactionResponse {
+            status: String,
+            envelope_xdr: Option<String>,
+            result_xdr: Option<String>,
+            /// A decimal string or a number, depending on the RPC version.
+            created_at: Option<Value>,
+        }
+
+        let ctx = self.soroban()?;
+        let deadline = tokio::time::Instant::now() + ctx.config.poll_timeout.min(MAX_LOOKUP_WAIT);
+        let response = loop {
+            let response: GetTransactionResponse = self
+                .rpc(ctx, "getTransaction", json!({ "hash": tx_hash }))
+                .await?;
+            if response.status != "NOT_FOUND" || tokio::time::Instant::now() >= deadline {
+                break response;
+            }
+            tokio::time::sleep(ctx.config.poll_interval).await;
+        };
+        match response.status.as_str() {
+            "SUCCESS" => {
+                let xdr = response.envelope_xdr.ok_or_else(|| {
+                    StellarSubmitError::Rpc("getTransaction: missing envelopeXdr".to_string())
+                })?;
+                let envelope = TransactionEnvelope::from_xdr_base64(xdr.trim(), Limits::none())
+                    .map_err(|e| StellarSubmitError::Xdr(format!("envelopeXdr: {e}")))?;
+                let closed_at = response
+                    .created_at
+                    .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
+                Ok(Some(ConfirmedTransaction {
+                    envelope,
+                    closed_at,
+                }))
+            }
+            "FAILED" => Err(StellarSubmitError::TransactionFailed {
+                hash: tx_hash.to_string(),
+                detail: response.result_xdr.unwrap_or_else(|| "unknown".to_string()),
+            }),
+            "NOT_FOUND" => Ok(None),
+            other => Err(StellarSubmitError::Rpc(format!(
+                "getTransaction: unexpected status {other}"
+            ))),
+        }
     }
 
     /// Builds, simulates, signs and submits a contract invocation, then polls
