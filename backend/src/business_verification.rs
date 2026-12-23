@@ -130,7 +130,7 @@ fn missing_documents(
         .filter(|kind| {
             let mut uploads = documents.iter().filter(|(uploaded, _)| uploaded == kind);
             if requested.contains(kind) {
-                !uploads.any(|(_, at)| reviewed_at.map_or(true, |reviewed| *at > reviewed))
+                !uploads.any(|(_, at)| reviewed_at.is_none_or(|reviewed| *at > reviewed))
             } else {
                 kind.required() && uploads.next().is_none()
             }

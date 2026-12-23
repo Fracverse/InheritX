@@ -28,6 +28,7 @@ pub mod middleware;
 pub mod password;
 pub mod plan_documents;
 pub mod plan_ops;
+pub mod succession_lifecycle;
 
 #[cfg(feature = "pdf")]
 pub mod pdf;

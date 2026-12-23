@@ -271,10 +271,10 @@ fn configuration_requirements(configuration: &Value, today: NaiveDate) -> Vec<Re
         ));
     }
     if condition == "scheduled"
-        && !configuration["scheduledDate"]
+        && configuration["scheduledDate"]
             .as_str()
             .and_then(|date| date.parse::<NaiveDate>().ok())
-            .is_some_and(|date| date >= today)
+            .is_none_or(|date| date < today)
     {
         missing.push(requirement(
             "conditions",

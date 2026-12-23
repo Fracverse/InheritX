@@ -152,7 +152,7 @@ pub async fn record_event_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     event: &DomainEvent,
 ) -> Result<(), sqlx::Error> {
-    record_event_on_conn(&mut **tx, event).await
+    record_event_on_conn(tx, event).await
 }
 
 /// Persists a [`DomainEvent`] on an existing PostgreSQL connection.
