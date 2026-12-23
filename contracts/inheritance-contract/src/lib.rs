@@ -13,7 +13,7 @@ mod yield_math;
 mod plan_maintenance;
 
 mod business_plan;
-use business_plan::BusinessPlanActivation;
+use business_plan::{BusinessPlanActivation, BusinessPlanAmendment, BusinessPlanCancellation};
 
 #[cfg(test)]
 mod test_business_plan;
@@ -262,6 +262,8 @@ pub enum AuxKey {
     Vs(u64, u32), // (plan_id, beneficiary_index) -> VestingSchedule
     // Business succession activation (Issue #1312)
     Bpa(Address, BytesN<32>), // (owner, plan_ref) -> BusinessPlanActivation
+    Bpc(Address, BytesN<32>), // (owner, plan_ref) -> cancellation record
+    Bpm(Address, BytesN<32>, u32), // (owner, plan_ref, version) -> amendment record
 }
 
 #[contracttype]
@@ -9257,6 +9259,50 @@ impl InheritanceContract {
         plan_ref: BytesN<32>,
     ) -> Option<BusinessPlanActivation> {
         business_plan::get_activation(&env, owner, plan_ref)
+    }
+
+    pub fn cancel_business_plan(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), InheritanceError> {
+        business_plan::cancel(&env, owner, plan_ref, reason_hash)
+    }
+
+    pub fn amend_business_plan(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+        version: u32,
+        previous_config_hash: BytesN<32>,
+        proposed_config_hash: BytesN<32>,
+    ) -> Result<(), InheritanceError> {
+        business_plan::amend(
+            &env,
+            owner,
+            plan_ref,
+            version,
+            previous_config_hash,
+            proposed_config_hash,
+        )
+    }
+
+    pub fn get_business_plan_cancellation(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+    ) -> Option<BusinessPlanCancellation> {
+        business_plan::get_cancellation(&env, owner, plan_ref)
+    }
+
+    pub fn get_business_plan_amendment(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+        version: u32,
+    ) -> Option<BusinessPlanAmendment> {
+        business_plan::get_amendment(&env, owner, plan_ref, version)
     }
 
     // ─── Beneficiary Identity Verification (Issue #1169) ──────────────

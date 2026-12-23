@@ -125,7 +125,7 @@ impl PaginationMeta {
         let total_pages = if safe_total == 0 {
             0
         } else {
-            ((safe_total as u64 + safe_limit as u64 - 1) / safe_limit as u64) as u32
+            (safe_total as u64).div_ceil(safe_limit as u64) as u32
         };
         Self {
             page: safe_page,
@@ -814,8 +814,7 @@ impl BusinessProfileRepository {
         .fetch_one(&self.pool)
         .await?;
 
-        let items_query = format!(
-            "SELECT b.id, b.owner_account, b.name, b.description, b.industry,
+        let items_query = "SELECT b.id, b.owner_account, b.name, b.description, b.industry,
                     b.registration_number, b.jurisdiction, b.country, b.address,
                     b.website, b.logo_url, b.registration_documents, b.status,
                     b.created_at, b.updated_at, b.deleted_at
@@ -827,10 +826,9 @@ impl BusinessProfileRepository {
              WHERE b.deleted_at IS NULL
                AND ($2::text IS NULL OR b.status = $2)
              ORDER BY b.created_at DESC, b.id DESC
-             LIMIT $3 OFFSET $4"
-        );
+             LIMIT $3 OFFSET $4";
 
-        let items = sqlx::query_as::<_, BusinessProfile>(&items_query)
+        let items = sqlx::query_as::<_, BusinessProfile>(items_query)
             .bind(wallet.trim())
             .bind(status.map(BusinessProfileStatus::as_str))
             .bind(i64::from(safe_limit))

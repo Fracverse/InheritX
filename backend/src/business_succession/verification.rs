@@ -314,7 +314,7 @@ pub fn validate_submission(req: &SubmitVerificationRequest) -> Result<(), Verifi
             );
         }
         let url = item.reference_url.trim();
-        if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+        if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) {
             errors.insert(
                 format!("evidence.{idx}.reference_url"),
                 "Evidence reference_url must start with http:// or https://".to_string(),
