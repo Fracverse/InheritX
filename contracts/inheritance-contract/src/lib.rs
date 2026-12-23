@@ -12,6 +12,12 @@ mod yield_math;
 
 mod plan_maintenance;
 
+mod business_plan;
+use business_plan::BusinessPlanActivation;
+
+#[cfg(test)]
+mod test_business_plan;
+
 #[cfg(test)]
 mod test_plan_maintenance;
 
@@ -254,6 +260,8 @@ pub enum AuxKey {
     Bcl(u64, u32, Address), // (plan_id, beneficiary_index, token) -> bool claimed
     // Vesting schedule (Issue #1278) — moved from DataKey to stay within 50-variant limit
     Vs(u64, u32), // (plan_id, beneficiary_index) -> VestingSchedule
+    // Business succession activation (Issue #1312)
+    Bpa(Address, BytesN<32>), // (owner, plan_ref) -> BusinessPlanActivation
 }
 
 #[contracttype]
@@ -9226,6 +9234,31 @@ impl InheritanceContract {
             supported_seps: Self::supported_seps(env),
         }
     }
+    // ─── Business Succession activation (Issue #1312) ─────────────────
+
+    /// Record that `owner` activated the Business Succession plan `plan_ref`
+    /// with the exact configuration `config_hash` commits to.
+    ///
+    /// Both values are SHA-256 digests computed off-chain. A plan can be
+    /// activated once; this records consent and moves no assets.
+    pub fn activate_business_plan(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+        config_hash: BytesN<32>,
+    ) -> Result<(), InheritanceError> {
+        business_plan::activate(&env, owner, plan_ref, config_hash)
+    }
+
+    /// The activation `owner` recorded for `plan_ref`, if any.
+    pub fn get_business_plan_activation(
+        env: Env,
+        owner: Address,
+        plan_ref: BytesN<32>,
+    ) -> Option<BusinessPlanActivation> {
+        business_plan::get_activation(&env, owner, plan_ref)
+    }
+
     // ─── Beneficiary Identity Verification (Issue #1169) ──────────────
 
     /// Sentinel meaning "no identity proof required for this beneficiary".

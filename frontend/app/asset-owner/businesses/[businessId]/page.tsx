@@ -57,83 +57,12 @@ function Documents({ documents }: { documents: BusinessDocument[] }) {
     }
   };
 
-  return (
-    <section aria-labelledby="documents-heading" className={panel}>
-      <h2 id="documents-heading" className="text-sm font-semibold">
-        Registration documents
-      </h2>
-      {error && (
-        <div className="mt-3">
-          <ErrorState message={error} />
-        </div>
-      )}
-      {documents.length === 0 ? (
-        <p className="mt-2 text-sm text-slate-400">No documents have been added.</p>
-      ) : (
-        <ul className="mt-3 space-y-2">
-          {documents.map((document) => (
-            <li
-              key={document.id}
-              className="flex items-center gap-3 rounded-xl border border-white/[0.08] p-3"
-            >
-              <FileText size={16} aria-hidden="true" className="shrink-0 text-slate-400" />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm">{document.filename}</span>
-                <span className="text-xs text-slate-500">
-                  Uploaded {formatDate(document.uploaded_at)}
-                </span>
-              </span>
-              <button
-                type="button"
-                aria-label={`Open ${document.filename}`}
-                disabled={opening !== null}
-                onClick={() => void open(document.id)}
-                className="text-xs text-[#33C5E0] hover:underline disabled:opacity-50"
-              >
-                {opening === document.id ? "Opening" : "Open"}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function Profile({ business }: { business: BusinessProfile }) {
-  // Only the owner can store a succession plan for the business.
-  const canCreatePlan = business.your_role === "owner";
-  const editHref = `/asset-owner/businesses/new?id=${encodeURIComponent(business.id)}`;
-
-  return (
-    <>
-      <header className={panel}>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex min-w-0 items-center gap-4">
-            <BusinessLogo business={business} />
-            <div className="min-w-0">
-              <h1 className="break-words text-2xl font-semibold">{business.name}</h1>
-              <p className="mt-1 text-xs text-slate-400">
-                Created {formatDate(business.created_at)} · Updated {formatDate(business.updated_at)}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-3">
-            {business.can_edit && (
-              <Link href={editHref} className={secondaryButton}>
-                <Pencil size={14} aria-hidden="true" /> Edit profile
-              </Link>
-            )}
-            {canCreatePlan && (
-              <Link href={CREATE_PLAN_HREF} className={primaryButton}>
-                <PlusCircle size={14} aria-hidden="true" /> Create plan
-              </Link>
-            )}
-          </div>
-        </div>
-        <p className="mt-5 max-w-3xl whitespace-pre-line text-sm leading-6 text-slate-300">
-          {business.description || "No business description provided."}
-        </p>
+  return <main className="mx-auto max-w-4xl space-y-6 px-4 py-8 text-white">
+    <Link href="/asset-owner" className="inline-flex items-center gap-2 text-sm text-slate-400 hover:text-white"><ArrowLeft size={16}/> Dashboard</Link>
+    {!isConnected ? <p className="rounded-xl border border-white/10 p-5 text-sm text-slate-300">Connect the wallet that owns this business to view its details.</p> : loading ? <div className="flex items-center gap-2 py-16 text-sm text-slate-400"><Loader2 className="animate-spin" size={18}/>Loading business profile…</div> : error ? <p role="alert" className="rounded-xl border border-red-500/20 bg-red-500/5 p-5 text-sm text-red-200">{error}</p> : business && <>
+      <header className="rounded-2xl border border-[#33C5E0]/20 bg-gradient-to-br from-[#33C5E0]/10 to-white/[0.02] p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4"><div className="flex items-center gap-4"><span className="flex h-14 w-14 items-center justify-center rounded-xl bg-[#33C5E0]/10 text-[#33C5E0]"><Building2/></span><div><p className="text-xs font-semibold uppercase tracking-wider text-[#33C5E0]">Business profile</p><h1 className="mt-1 text-2xl font-semibold">{business.name}</h1><p className="mt-1 text-sm text-slate-400">Created {new Date(business.created_at).toLocaleDateString()}</p></div></div><div className="flex items-center gap-3"><span className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs capitalize text-slate-200">{business.status}</span><Link href={`/asset-owner/businesses/new?id=${encodeURIComponent(business.id)}`} className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5">Edit profile</Link><Link href={`/asset-owner/businesses/${encodeURIComponent(business.id)}/verification`} className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5">Ownership verification</Link></div></div>
+        <p className="mt-5 max-w-3xl text-sm leading-6 text-slate-300">{business.description || "No business description provided."}</p>
       </header>
 
       <VerificationStatus status={business.status} />

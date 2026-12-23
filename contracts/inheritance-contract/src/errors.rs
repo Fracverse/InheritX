@@ -89,6 +89,7 @@ inheritance_errors! {
         ContractPaused = 26,
         IncompatibleVersion = 54,
         InvalidBatchSize = 55,
+        PlanAlreadyActivated = 56,
     }
 }
 
@@ -121,8 +122,8 @@ mod tests {
                 assert_eq!(soroban_sdk::Error::from(error), wire);
             }
         }
-        // All legacy values 1..=53, the gaps 24..=26, and new codes 54..=55.
-        assert_eq!(seen, ((1u64 << 56) - 1) & !1);
+        // All legacy values 1..=53, the gaps 24..=26, and new codes 54..=56.
+        assert_eq!(seen, ((1u64 << 57) - 1) & !1);
     }
 
     #[test]
