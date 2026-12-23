@@ -48,7 +48,7 @@ describe("business requests", () => {
 
   it("keeps the server's explanation of a failure", async () => {
     server.use(
-      http.get("*/api/businesses/:id", () =>
+      http.get("*/api/businesses/:id/overview", () =>
         HttpResponse.json({ error: "Business not found" }, { status: 404 }),
       ),
     );

@@ -139,7 +139,9 @@ export async function getBusinessDashboard(signer: WalletSigner): Promise<Busine
 }
 
 export async function getBusiness(signer: WalletSigner, id: string): Promise<BusinessProfile> {
-  return (await walletFetch(signer, "GET", businessPath(id))).json();
+  // Served by the overview read model, distinct from the business-succession
+  // CRUD endpoint at the same base path.
+  return (await walletFetch(signer, "GET", `${businessPath(id)}/overview`)).json();
 }
 
 /** Creates a profile, or updates the one with `id`. Returns its id. */
