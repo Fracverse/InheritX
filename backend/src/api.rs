@@ -652,6 +652,53 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/business-succession-plans/{plan_id}/withdraw",
             post(business_plan_activation::withdraw_plan),
         )
+        // Transaction tracking endpoints (Issue #1357 BE-BS-22)
+        .route(
+            "/api/businesses/{business_id}/succession/transactions",
+            get(crate::business_succession::list_business_transactions),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/transactions",
+            get(crate::business_succession::list_plan_transactions),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession/transactions/{transaction_id}",
+            get(crate::business_succession::get_transaction),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession/transactions/{transaction_id}/reconcile",
+            post(crate::business_succession::reconcile_transaction),
+        )
+        // Receipt generation endpoints (Issue #1358 BE-BS-23)
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts/onchain",
+            post(crate::business_succession::generate_onchain_receipt),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts/offchain",
+            post(crate::business_succession::generate_offchain_receipt),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts",
+            get(crate::business_succession::list_plan_receipts),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession/receipts/{receipt_id}",
+            get(crate::business_succession::get_receipt),
+        )
+        // Asset eligibility validation endpoints (Issue #1343 BE-BS-21)
+        .route(
+            "/api/businesses/{business_id}/assets/{asset_id}/eligibility",
+            get(crate::business_succession::check_asset_eligibility),
+        )
+        .route(
+            "/api/businesses/{business_id}/assets/eligibility/batch",
+            post(crate::business_succession::check_multiple_assets_eligibility),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/assets/revalidate",
+            post(crate::business_succession::revalidate_plan_assets),
+        )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
         .route("/api/genetic/{plan_id}/privacy", get(get_genetic_privacy))

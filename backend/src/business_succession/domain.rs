@@ -512,3 +512,61 @@ pub struct BusinessSuccessionOverview {
     pub pending_approvals_count: i64,
     pub in_flight_transactions_count: i64,
 }
+
+// ── Transfer Receipt ─────────────────────────────────────────────────────────
+
+/// Immutable attestation that an asset transfer from business owner to successor
+/// was successfully completed. Receipts are generated idempotently when:
+/// - On-chain transfers reach `confirmed` status with valid `tx_hash`
+/// - Off-chain transfers are manually confirmed with external reference
+///
+/// Failed, canceled, or incomplete transfers NEVER produce receipts.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TransferReceipt {
+    pub id: Uuid,
+    pub business_id: Uuid,
+    pub plan_id: Uuid,
+    pub successor_id: Uuid,
+    pub asset_id: Uuid,
+    pub ledger_type: AssetLedgerType,
+    pub transaction_id: Option<Uuid>,
+    pub transaction_hash: Option<String>,
+    pub external_reference: Option<String>,
+    pub asset_name: String,
+    pub asset_category: String,
+    pub transfer_description: String,
+    pub successor_name: String,
+    pub successor_email: String,
+    pub successor_wallet: Option<String>,
+    pub allocation_bps: i32,
+    pub confirmation_signature: Option<String>,
+    pub confirmed_by_wallet: String,
+    pub confirmed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TransferReceipt {
+    /// Returns the cryptographic or external proof of transfer completion.
+    pub fn proof(&self) -> String {
+        match self.ledger_type {
+            AssetLedgerType::OnChain => self
+                .transaction_hash
+                .clone()
+                .unwrap_or_else(|| "<missing tx_hash>".to_string()),
+            AssetLedgerType::OffChain => self
+                .external_reference
+                .clone()
+                .unwrap_or_else(|| "<missing reference>".to_string()),
+        }
+    }
+
+    /// Returns true if the receipt has valid cryptographic/external proof.
+    pub fn has_valid_proof(&self) -> bool {
+        match self.ledger_type {
+            AssetLedgerType::OnChain => {
+                self.transaction_id.is_some() && self.transaction_hash.is_some()
+            }
+            AssetLedgerType::OffChain => self.external_reference.is_some(),
+        }
+    }
+}

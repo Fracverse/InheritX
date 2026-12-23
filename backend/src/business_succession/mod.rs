@@ -11,8 +11,10 @@
 
 pub mod authz;
 pub mod domain;
+pub mod eligibility;
 pub mod events;
 pub mod profiles;
+pub mod receipts;
 pub mod services;
 pub mod soroban;
 pub mod verification;
@@ -37,10 +39,9 @@ use uuid::Uuid;
 
 pub use authz::{AuthorizationPolicy, AuthorizedCaller};
 pub use domain::{
-    ApprovalQuorum, ApprovalRecord, ApprovalRequestRecord, AssetLedgerType,
-    AssetVerificationStatus, BusinessProfileStatus, BusinessSuccessionGuardian,
-    BusinessSuccessionOverview, BusinessSuccessionPlan, DomainError, PlanWithTransitions,
-    ProofOfLifeRecord, SuccessorAllocation, SuccessorRecord, TriggerCondition,
+    ApprovalQuorum, ApprovalRecord, AssetLedgerType, AssetVerificationStatus,
+    BusinessProfileStatus, BusinessSuccessionOverview, BusinessSuccessionPlan, DomainError,
+    PlanWithTransitions, SuccessorAllocation, SuccessorRecord, TransferReceipt, TriggerCondition,
 };
 pub use events::{DomainEvent, DomainEventType, OutboxStatus, RetryPolicy};
 pub use profiles::{
@@ -64,6 +65,8 @@ pub use verification::{
     VerificationEvidenceRecord, VerificationHistoryEntry, VerificationStatus,
 };
 
+pub use receipts::TransferReceiptService;
+
 #[derive(Debug, Deserialize)]
 pub struct TransitionPlanRequest {
     pub target_status: SuccessionPlanStatus,
@@ -79,24 +82,32 @@ pub struct RecordApprovalRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CreateGuardianHttpRequest {
-    pub wallet_address: String,
-    pub name: String,
-    pub email: String,
+pub struct GenerateOnChainReceiptRequest {
+    pub transaction_id: Uuid,
     #[serde(default)]
-    pub phone: Option<String>,
-    pub responsibility: String,
+    pub confirmation_signature: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CreateApprovalRequestHttpRequest {
+pub struct GenerateOffChainReceiptRequest {
+    pub plan_id: Uuid,
+    pub asset_id: Uuid,
+    pub successor_id: Uuid,
+    pub external_reference: String,
     #[serde(default)]
-    pub expires_in_seconds: Option<i64>,
+    pub transfer_description: Option<String>,
+    #[serde(default)]
+    pub confirmation_signature: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct LinkProofOfLifeHttpRequest {
-    pub linked_plan_id: Uuid,
+pub struct ListTransactionsQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckAssetsEligibilityRequest {
+    pub asset_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -848,6 +859,452 @@ pub async fn archive_business_profile(
         )
             .into_response(),
         Err(err) => err.into_response(),
+    }
+}
+
+// ── Transfer Receipt Handlers (BE-BS-23 / Issue #1358) ───────────────────────
+
+/// `POST /api/businesses/{business_id}/succession/receipts/on-chain`
+///
+/// Generates a receipt for a confirmed on-chain transfer. Idempotent: returns
+/// existing receipt if already generated for the given transaction_id.
+pub async fn generate_onchain_receipt(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(body): Json<GenerateOnChainReceiptRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+
+    match coordinator(&state)
+        .receipts
+        .generate_onchain_receipt(
+            body.transaction_id,
+            &caller.wallet,
+            body.confirmation_signature.as_deref(),
+        )
+        .await
+    {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": receipt })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/succession/receipts/off-chain`
+///
+/// Generates a receipt for a confirmed off-chain transfer. Idempotent: returns
+/// existing receipt if already generated for the given asset_id + successor_id.
+pub async fn generate_offchain_receipt(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(body): Json<GenerateOffChainReceiptRequest>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+
+    match coordinator(&state)
+        .receipts
+        .generate_offchain_receipt(
+            business_id,
+            body.plan_id,
+            body.asset_id,
+            body.successor_id,
+            &body.external_reference,
+            body.transfer_description.as_deref(),
+            &caller.wallet,
+            body.confirmation_signature.as_deref(),
+        )
+        .await
+    {
+        Ok(receipt) => (
+            StatusCode::CREATED,
+            Json(json!({ "status": "ok", "data": receipt })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/receipts`
+///
+/// Lists all transfer receipts for a succession plan, ordered by confirmation
+/// time (newest first). Requires ViewExecutionStatus permission.
+pub async fn list_plan_receipts(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    match coordinator(&state)
+        .receipts
+        .list_receipts_for_plan(business_id, plan_id)
+        .await
+    {
+        Ok(receipts) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": receipts })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession/receipts/{receipt_id}`
+///
+/// Retrieves a single transfer receipt by ID. Enforces authorization via
+/// business_id membership check.
+pub async fn get_receipt(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, receipt_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    match coordinator(&state)
+        .receipts
+        .get_receipt(business_id, receipt_id)
+        .await
+    {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": receipt })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+// ── Transaction Tracking Handlers (BE-BS-22 / Issue #1357) ───────────────────
+
+/// `GET /api/businesses/{business_id}/succession/transactions`
+///
+/// Lists all Soroban contract transactions for a business, ordered by created_at DESC.
+/// Supports optional `limit` query parameter (default 100, max 1000).
+pub async fn list_business_transactions(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Query(query): Query<ListTransactionsQuery>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    match coordinator(&state)
+        .execution
+        .list_transactions_for_business(business_id, query.limit)
+        .await
+    {
+        Ok(transactions) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": transactions })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/transactions`
+///
+/// Lists all Soroban contract transactions for a succession plan, ordered by created_at DESC.
+pub async fn list_plan_transactions(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    match coordinator(&state)
+        .execution
+        .list_transactions_for_plan(business_id, plan_id)
+        .await
+    {
+        Ok(transactions) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": transactions })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession/transactions/{transaction_id}`
+///
+/// Retrieves a single Soroban contract transaction by ID.
+/// Enforces business authorization via business_id check.
+pub async fn get_transaction(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, transaction_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    match coordinator(&state)
+        .execution
+        .get_transaction(business_id, transaction_id)
+        .await
+    {
+        Ok(transaction) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": transaction })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/succession/transactions/{transaction_id}/reconcile`
+///
+/// Manually triggers transaction status reconciliation by polling Stellar RPC.
+/// Useful for debugging or forcing status updates after network issues.
+pub async fn reconcile_transaction(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, transaction_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let caller = match authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewExecutionStatus,
+    )
+    .await
+    {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
+    };
+
+    // Verify transaction belongs to business
+    match coordinator(&state)
+        .execution
+        .get_transaction(business_id, transaction_id)
+        .await
+    {
+        Ok(_) => {} // Transaction exists and belongs to business
+        Err(err) => return err.into_response(),
+    }
+
+    match coordinator(&state)
+        .execution
+        .reconcile_transaction_status(transaction_id)
+        .await
+    {
+        Ok(updated_transaction) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "data": updated_transaction,
+                "reconciled_by": caller.wallet,
+            })),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+// ── Asset Eligibility Handlers (Issue #1343) ─────────────────────────────────
+
+/// `GET /api/businesses/{business_id}/assets/{asset_id}/eligibility`
+///
+/// Checks if a single asset is eligible for inclusion in a succession plan.
+/// Performs all 6 validation checks and returns detailed eligibility result.
+pub async fn check_asset_eligibility(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, asset_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    let eligibility_service = crate::business_succession::eligibility::AssetEligibilityService::new(
+        state.db_pool.clone(),
+    );
+
+    match eligibility_service
+        .check_asset_eligibility(business_id, asset_id)
+        .await
+    {
+        Ok(eligibility) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": eligibility })),
+        )
+            .into_response(),
+        Err(crate::business_succession::eligibility::EligibilityError::AssetNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Asset not found or does not belong to this business" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Eligibility check failed: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/businesses/{business_id}/assets/eligibility/batch`
+///
+/// Checks eligibility for multiple assets in a single request.
+/// Returns array of eligibility results, one per asset.
+pub async fn check_multiple_assets_eligibility(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Json(body): Json<CheckAssetsEligibilityRequest>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    let eligibility_service = crate::business_succession::eligibility::AssetEligibilityService::new(
+        state.db_pool.clone(),
+    );
+
+    match eligibility_service
+        .check_multiple_assets(business_id, &body.asset_ids)
+        .await
+    {
+        Ok(eligibilities) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "data": eligibilities })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Batch eligibility check failed: {}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/businesses/{business_id}/succession-plans/{plan_id}/assets/eligibility`
+///
+/// Revalidates eligibility for all assets assigned to a plan.
+/// Returns only assets that are NOW ineligible (eligibility may have changed since assignment).
+/// Used before plan activation to ensure all assets are still valid.
+pub async fn revalidate_plan_assets(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Err(err) = authorize_business_action(
+        &state.db_pool,
+        &ctx,
+        business_id,
+        SuccessionAction::ViewBusiness,
+    )
+    .await
+    {
+        return err.into_response();
+    }
+
+    let eligibility_service = crate::business_succession::eligibility::AssetEligibilityService::new(
+        state.db_pool.clone(),
+    );
+
+    match eligibility_service
+        .revalidate_plan_assets(business_id, plan_id)
+        .await
+    {
+        Ok(ineligible_assets) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "data": {
+                    "ineligible_count": ineligible_assets.len(),
+                    "ineligible_assets": ineligible_assets,
+                }
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Revalidation failed: {}", e) })),
+        )
+            .into_response(),
     }
 }
 
