@@ -33,6 +33,7 @@ use crate::auth::{
     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
 };
 use crate::business_assets;
+use crate::business_overview;
 use crate::business_plan_activation;
 use crate::business_succession;
 use crate::cache::PlanCache;
@@ -691,6 +692,16 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/business-verifications/{business_id}/documents/{document_id}/download",
             get(business_verification::download_for_review),
+        )
+        // Succession execution orchestration (BE-BS-21)
+        .route(
+            "/api/admin/plans/{id}/execution",
+            get(crate::succession_execution::get_execution)
+                .post(crate::succession_execution::start_execution),
+        )
+        .route(
+            "/api/admin/plans/{id}/execution/reconcile",
+            post(crate::succession_execution::reconcile_execution),
         )
         .route_layer(from_fn(jwt_auth_middleware));
 
@@ -1921,20 +1932,22 @@ async fn create_business_succession_plan(
     if !valid_business_succession_payload(&payload) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    for value in payload
-        .get("assets")
-        .and_then(serde_json::Value::as_array)
-        .expect("validated assets")
-    {
-        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-        };
-        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
-            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
-            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        if !eligible {
-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    let Some(asset_ids) = succession_asset_ids(&payload, business_id) else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    match store_business_succession_plan(&state, &wallet, business_id, &asset_ids, &payload).await {
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(Err(ineligible)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "Some assets cannot be included in this plan",
+                "ineligible_assets": ineligible,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            error!(business_id = %business_id, error = %e, "Failed to store succession plan");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
