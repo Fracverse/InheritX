@@ -81,20 +81,33 @@ async fn send(
     uri: &str,
     wallet: Option<&Wallet>,
 ) -> axum::response::Response {
+    send_body(app, method, uri, wallet, None).await
+}
+
+async fn send_body(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    wallet: Option<&Wallet>,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let body = body.map(|value| value.to_string()).unwrap_or_default();
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header("User-Agent", "InheritX-Test/1.0");
+        .header("User-Agent", "InheritX-Test/1.0")
+        .header("Content-Type", "application/json");
     if let Some(Wallet(key)) = wallet {
         let timestamp = next_timestamp();
-        let hash = Sha256::digest(format!("Stellar Signed Message:\n{timestamp}.").as_bytes());
+        let hash =
+            Sha256::digest(format!("Stellar Signed Message:\n{timestamp}.{body}").as_bytes());
         builder = builder
             .header("X-Public-Key", hex::encode(key.verifying_key().to_bytes()))
             .header("X-Timestamp", timestamp.to_string())
             .header("X-Signature", hex::encode(key.sign(&hash).to_bytes()));
     }
     app.clone()
-        .oneshot(builder.body(Body::empty()).unwrap())
+        .oneshot(builder.body(Body::from(body)).unwrap())
         .await
         .unwrap()
 }
@@ -324,4 +337,288 @@ async fn schema_keeps_on_chain_and_off_chain_assets_distinct() {
         .await;
         assert!(result.is_err(), "{ledger} row must be rejected");
     }
+}
+
+fn asset_input() -> Value {
+    json!({
+        "name": "Harbour shares", "category": "company_shares", "description": "Class A",
+        "quantity": "250.5", "identifier": "CERT-001",
+        "estimated_value": "1000.50", "currency": "USD", "ledger_type": "off_chain"
+    })
+}
+
+fn plan_input(business: Uuid, assets: &[Value]) -> Value {
+    json!({
+        "businessId": business, "assets": assets, "condition": "owner_death", "guardianCount": 1,
+        "successors": [{
+            "name": "Ada", "email": "ada@example.test", "wallet": "",
+            "relationship": "Partner", "allocation": 100
+        }]
+    })
+}
+
+#[tokio::test]
+async fn registered_assets_are_listed_with_details_documents_and_eligibility() {
+    let pool = require_pool!();
+    let (business, members) =
+        insert_business(&pool, &[("owner", "active"), ("viewer", "active")]).await;
+    let (_, outsider) = insert_business(&pool, &[("owner", "active")]).await;
+    let app = app(pool.clone());
+    let uri = format!("/api/businesses/{business}/assets");
+
+    for (wallet, status) in [
+        (&members[1], StatusCode::FORBIDDEN),
+        (&outsider[0], StatusCode::NOT_FOUND),
+        (&members[0], StatusCode::CREATED),
+    ] {
+        let response = send_body(&app, "POST", &uri, Some(wallet), Some(asset_input())).await;
+        assert_eq!(response.status(), status);
+    }
+    let mut missing = asset_input();
+    missing["identifier"] = json!("");
+    let response = send_body(&app, "POST", &uri, Some(&members[0]), Some(missing)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let list = body_json(send(&app, "GET", &uri, Some(&members[0])).await).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    let asset = &list["data"][0];
+    assert_eq!(asset["business_id"], json!(business));
+    assert_eq!(asset["quantity"], "250.5000000");
+    assert_eq!(asset["identifier"], "CERT-001");
+    assert_eq!(asset["can_remove"], true);
+    assert_eq!(asset["eligible_for_plan"], true);
+    assert_eq!(asset["documents"], json!([]));
+
+    let details = format!("/api/business-assets/{}", asset["id"].as_str().unwrap());
+    let document = json!({
+        "document_type": "supporting_evidence", "filename": "deed.pdf",
+        "content_type": "application/pdf", "content_base64": "JVBERi0="
+    });
+    let upload = format!("{details}/documents");
+    let response = send_body(
+        &app,
+        "POST",
+        &upload,
+        Some(&members[1]),
+        Some(document.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = send_body(&app, "POST", &upload, Some(&members[0]), Some(document)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let mut edited = asset_input();
+    edited["quantity"] = Value::Null;
+    edited["ownership_share_bps"] = json!(2500);
+    let response = send_body(&app, "PUT", &details, Some(&members[0]), Some(edited)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A viewer sees the same assets but cannot archive them.
+    let list = body_json(send(&app, "GET", &uri, Some(&members[1])).await).await;
+    let asset = &list["data"][0];
+    assert_eq!(asset["quantity"], Value::Null);
+    assert_eq!(asset["ownership_share_bps"], 2500);
+    assert_eq!(asset["documents"][0]["filename"], "deed.pdf");
+    assert_eq!(asset["can_remove"], false);
+    assert_eq!(asset["eligible_for_plan"], true);
+}
+
+#[tokio::test]
+async fn submitted_succession_plans_hold_their_assets_until_cancelled() {
+    let pool = require_pool!();
+    let (business, members) = insert_business(&pool, &[("owner", "active")]).await;
+    let owner = Some(&members[0]);
+    let asset = insert_asset(&pool, business).await;
+    let app = app(pool.clone());
+    let submit = format!("/api/businesses/{business}/succession-plans");
+    let details = format!("/api/business-assets/{asset}");
+
+    // The id is matched whatever its letter case.
+    let upper = json!(asset.to_string().to_uppercase());
+    let response = send_body(
+        &app,
+        "POST",
+        &submit,
+        owner,
+        Some(plan_input(business, &[upper])),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let plan = body_json(response).await["id"].clone();
+
+    let data = body_json(send(&app, "GET", &details, owner).await).await["data"].clone();
+    assert_eq!(data["plans"][0]["id"], plan);
+    assert_eq!(data["plans"][0]["kind"], "business_succession");
+    assert_eq!(data["eligible_for_plan"], false);
+    assert!(data["ineligibility_reason"]
+        .as_str()
+        .unwrap()
+        .contains("another plan"));
+
+    let response = send(&app, "DELETE", &details, owner).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = send_body(&app, "PUT", &details, owner, Some(asset_input())).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let again = Some(plan_input(business, &[json!(asset)]));
+    let response = send_body(&app, "POST", &submit, owner, again.clone()).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(response).await;
+    assert_eq!(body["ineligible_assets"][0]["id"], json!(asset));
+    assert_eq!(body["ineligible_assets"][0]["name"], "Harbour Warehouse");
+
+    sqlx::query("UPDATE business_succession_plans SET status = 'cancelled' WHERE business_id = $1")
+        .bind(business)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = send_body(&app, "POST", &submit, owner, again).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn submitting_a_plan_stores_its_successors_ready_to_invite() {
+    let pool = require_pool!();
+    let (business, members) = insert_business(&pool, &[("owner", "active")]).await;
+    let owner = Some(&members[0]);
+    let asset = insert_asset(&pool, business).await;
+    let app = app(pool.clone());
+    let submit = format!("/api/businesses/{business}/succession-plans");
+    let wallet = stellar_strkey::ed25519::PublicKey([9; 32]).to_string();
+    let mut plan = plan_input(business, &[json!(asset)]);
+    plan["successors"] = json!([
+        {"name": " Ada ", "email": "Ada@example.test", "wallet": wallet.as_str(), "relationship": "Partner", "allocation": 60},
+        {"name": "Grace", "email": "grace@example.test", "wallet": "", "relationship": "Child", "allocation": 40}
+    ]);
+
+    // A refused submission leaves nothing behind.
+    let mut invalid = plan.clone();
+    invalid["successors"][1]["relationship"] = json!("x".repeat(101));
+    let response = send_body(&app, "POST", &submit, owner, Some(invalid)).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let plans: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM business_succession_plans WHERE business_id = $1")
+            .bind(business)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(plans, 0);
+
+    let response = send_body(&app, "POST", &submit, owner, Some(plan)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = body_json(response).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let details = format!("/api/business-succession-plans/{id}");
+    let stored = body_json(send(&app, "GET", &details, owner).await).await;
+    assert_eq!(stored["status"], "submitted");
+    assert_eq!(stored["configuration"]["assets"], json!([asset]));
+    let uri = format!("{submit}/{id}/successors");
+    let rows = body_json(send(&app, "GET", &uri, owner).await).await;
+    let mut rows = rows.as_array().unwrap().clone();
+    rows.sort_by_key(|row| row["email"].to_string());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "Ada");
+    assert_eq!(rows[0]["email"], "ada@example.test");
+    assert_eq!(rows[0]["wallet_address"], json!(wallet));
+    assert_eq!(rows[0]["allocation"], 60);
+    assert_eq!(rows[0]["status"], "pending");
+    assert_eq!(rows[1]["wallet_address"], Value::Null);
+    assert_eq!(rows[1]["relationship"], "Child");
+
+    // They can be removed again before activation.
+    let successor = format!("{uri}/{}", rows[1]["id"].as_str().unwrap());
+    let response = send(&app, "DELETE", &successor, owner).await;
+    assert!(response.status().is_success());
+    let rows = body_json(send(&app, "GET", &uri, owner).await).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn plans_reject_foreign_archived_and_rejected_assets() {
+    let pool = require_pool!();
+    let (business, members) = insert_business(&pool, &[("owner", "active")]).await;
+    let (other, _) = insert_business(&pool, &[("owner", "active")]).await;
+    let good = insert_asset(&pool, business).await;
+    let foreign = insert_asset(&pool, other).await;
+    let archived = insert_asset(&pool, business).await;
+    let rejected = insert_asset(&pool, business).await;
+    sqlx::query("UPDATE business_assets SET removed_at = NOW() WHERE id = $1")
+        .bind(archived)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE business_assets SET verification_status = 'rejected' WHERE id = $1")
+        .bind(rejected)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = app(pool.clone());
+    let submit = format!("/api/businesses/{business}/succession-plans");
+
+    for bad in [foreign, archived, rejected] {
+        let input = plan_input(business, &[json!(good), json!(bad)]);
+        let response = send_body(&app, "POST", &submit, Some(&members[0]), Some(input)).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = body_json(response).await;
+        assert_eq!(body["ineligible_assets"].as_array().unwrap().len(), 1);
+        assert_eq!(body["ineligible_assets"][0]["id"], json!(bad));
+    }
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM business_succession_plans WHERE business_id = $1")
+            .bind(business)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[tokio::test]
+async fn simultaneous_submissions_cannot_share_an_asset() {
+    let pool = require_pool!();
+    let (business, members) = insert_business(&pool, &[("owner", "active")]).await;
+    let asset = insert_asset(&pool, business).await;
+    let app = app(pool.clone());
+    let submit = format!("/api/businesses/{business}/succession-plans");
+    let request = || {
+        send_body(
+            &app,
+            "POST",
+            &submit,
+            Some(&members[0]),
+            Some(plan_input(business, &[json!(asset)])),
+        )
+    };
+    let (a, b, c) = tokio::join!(request(), request(), request());
+    let accepted = [a, b, c]
+        .iter()
+        .filter(|response| response.status() == StatusCode::OK)
+        .count();
+    assert_eq!(accepted, 1);
+}
+
+#[tokio::test]
+async fn drafts_can_be_saved_resumed_and_deleted_by_the_owner_only() {
+    let pool = require_pool!();
+    let (business, members) =
+        insert_business(&pool, &[("owner", "active"), ("editor", "active")]).await;
+    let owner = Some(&members[0]);
+    let app = app(pool.clone());
+    let uri = format!("/api/businesses/{business}/succession-draft");
+
+    let response = send(&app, "GET", &uri, owner).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for name in ["Ada", "Grace"] {
+        let draft = json!({"businessId": business, "successors": [{"name": name}]});
+        let response = send_body(&app, "PUT", &uri, owner, Some(draft.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = body_json(send(&app, "GET", &uri, owner).await).await;
+        assert_eq!(saved, draft);
+    }
+    let response = send(&app, "GET", &uri, Some(&members[1])).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = send(&app, "DELETE", &uri, owner).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send(&app, "GET", &uri, owner).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

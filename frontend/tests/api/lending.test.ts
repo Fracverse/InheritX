@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../mocks/server";
+import { createTestWallet } from "../mocks/businesses";
 import { LendingAPI } from "@/app/lib/api/lending";
 
 const getToken = () => "test-token";
@@ -45,9 +46,42 @@ describe("LendingAPI", () => {
   });
 
   describe("deposit", () => {
-    it("returns tx_hash on success", async () => {
-      const result = await api.deposit("1000");
-      expect(result.tx_hash).toContain("1000");
+    it("sends the signed transaction with the wallet's signature", async () => {
+      const wallet = createTestWallet();
+      let body = "";
+      let headers = new Headers();
+      server.use(
+        http.post("/api/lending/deposit", async ({ request }) => {
+          headers = request.headers;
+          body = await request.text();
+          return HttpResponse.json({ tx_hash: "h", amount: "1000", shares: "990", status: "COMPLETED" });
+        }),
+      );
+      const result = await api.deposit("1000", "signed-xdr", wallet);
+      expect(result).toEqual({ tx_hash: "h", amount: "1000", shares: "990", status: "COMPLETED" });
+      expect(JSON.parse(body)).toEqual({ amount: "1000", signed_transaction: "signed-xdr" });
+      expect(wallet.signed(headers, body)).toBe(true);
+    });
+
+    it("uses the bearer token without a wallet signer", async () => {
+      let authorization: string | null = null;
+      server.use(
+        http.post("/api/lending/deposit", ({ request }) => {
+          authorization = request.headers.get("Authorization");
+          return HttpResponse.json({ tx_hash: "h" });
+        }),
+      );
+      await api.deposit("1000", "signed-xdr");
+      expect(authorization).toBe("Bearer test-token");
+    });
+
+    it("reports an unconfirmed transaction as pending", async () => {
+      server.use(
+        http.post("/api/lending/deposit", () =>
+          HttpResponse.json({ tx_hash: "h", amount: "1", shares: "1", status: "PENDING" }, { status: 202 }),
+        ),
+      );
+      expect((await api.deposit("1", "signed-xdr")).status).toBe("PENDING");
     });
 
     it("throws on insufficient funds", async () => {
@@ -56,7 +90,7 @@ describe("LendingAPI", () => {
           HttpResponse.json({ error: "Insufficient funds" }, { status: 400 }),
         ),
       );
-      await expect(api.deposit("999999999")).rejects.toThrow(
+      await expect(api.deposit("999999999", "signed-xdr")).rejects.toThrow(
         "Insufficient funds",
       );
     });
@@ -64,7 +98,7 @@ describe("LendingAPI", () => {
 
   describe("withdraw", () => {
     it("returns tx_hash on success", async () => {
-      const result = await api.withdraw("500");
+      const result = await api.withdraw("500", "signed-xdr");
       expect(result.tx_hash).toContain("500");
     });
 
@@ -77,7 +111,7 @@ describe("LendingAPI", () => {
           ),
         ),
       );
-      await expect(api.withdraw("999999")).rejects.toThrow(
+      await expect(api.withdraw("999999", "signed-xdr")).rejects.toThrow(
         "Insufficient shares",
       );
     });

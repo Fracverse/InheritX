@@ -20,7 +20,7 @@ describe("BusinessAssetsAPI lifecycle", () => {
   it("lists, creates, edits and archives assets through signed requests", async () => {
     const client = fixtureClient();
     const api = new BusinessAssetsAPI(client as never);
-    const input = { name: "Factory", category: "shares", description: "", declared_legal_owner: null, ownership_share_bps: null, estimated_value: null, currency: null, ledger_type: "off_chain" as const, network: null, contract_address: null, transfer_restrictions: [] };
+    const input = { name: "Factory", category: "company_shares", description: "", declared_legal_owner: null, ownership_share_bps: 5000, quantity: null, identifier: "CERT-1", estimated_value: null, currency: null, ledger_type: "off_chain" as const, network: null, contract_address: null, transfer_restrictions: [] };
 
     await expect(api.listBusinessAssets("business-1", signer)).resolves.toHaveLength(1);
     await expect(api.createBusinessAsset("business-1", input, signer)).resolves.toMatchObject({ name: "Factory" });

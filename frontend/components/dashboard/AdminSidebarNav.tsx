@@ -21,6 +21,7 @@ const adminNavItems = [
   { label: "Users", href: "/admin/users", icon: Users },
   { label: "Plans", href: "/admin/plans", icon: FileStack },
   { label: "Payouts", href: "/admin/payouts", icon: ArrowLeftRight },
+  { label: "Business Verification", href: "/admin/business-verifications", icon: ShieldCheck },
 ];
 
 function AdminNavLinks({ onClose }: { onClose?: () => void }) {
