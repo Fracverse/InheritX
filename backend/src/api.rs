@@ -33,6 +33,7 @@ use crate::auth::{
     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
 };
 use crate::business_assets;
+use crate::business_plan_activation;
 use crate::business_succession;
 use crate::cache::PlanCache;
 use crate::kyc_webhook::kyc_webhook_handler;
