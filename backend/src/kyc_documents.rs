@@ -48,8 +48,28 @@ pub struct KycDocumentResponse {
     pub url: String,
 }
 
+/// What a business upload is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusinessDocumentKind {
+    #[default]
+    Registration,
+    Logo,
+}
+
+impl BusinessDocumentKind {
+    pub fn document_type(self) -> &'static str {
+        match self {
+            BusinessDocumentKind::Registration => "business_registration",
+            BusinessDocumentKind::Logo => "business_logo",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BusinessDocumentUploadRequest {
+    #[serde(default)]
+    pub kind: BusinessDocumentKind,
     pub filename: String,
     pub content_type: String,
     pub content_base64: String,
@@ -73,6 +93,12 @@ pub async fn upload_business_document(
             "Upload a JPEG, PNG or PDF",
         );
     };
+    if payload.kind == BusinessDocumentKind::Logo && extension == "pdf" {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Upload the logo as a JPEG or PNG",
+        );
+    }
     let bytes = match STANDARD.decode(&payload.content_base64) {
         Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_KYC_UPLOAD_BYTES => bytes,
         _ => {
@@ -82,6 +108,12 @@ pub async fn upload_business_document(
             )
         }
     };
+    if !content_matches_type(&bytes, &payload.content_type) {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "The file's contents do not match its type",
+        );
+    }
     let filename = sanitize_filename(&payload.filename);
     let id = Uuid::new_v4();
     let stored_path = match persist_bytes(&storage_dir(), id, extension, &bytes).await {
@@ -94,8 +126,8 @@ pub async fn upload_business_document(
         }
     };
     let saved = sqlx::query(
-        "INSERT INTO kyc_documents (id, owner_address, document_type, filename, content_type, size_bytes, storage_path) VALUES ($1,$2,'business_registration',$3,$4,$5,$6)",
-    ).bind(id).bind(&owner_address).bind(&filename).bind(&payload.content_type).bind(bytes.len() as i64)
+        "INSERT INTO kyc_documents (id, owner_address, document_type, filename, content_type, size_bytes, storage_path) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    ).bind(id).bind(&owner_address).bind(payload.kind.document_type()).bind(&filename).bind(&payload.content_type).bind(bytes.len() as i64)
      .bind(stored_path.to_string_lossy().to_string()).execute(&state.db_pool).await;
     if let Err(err) = saved {
         tracing::error!(error = %err, "Failed to store business document metadata");
@@ -129,6 +161,16 @@ pub(crate) fn extension_for_content_type(content_type: &str) -> Option<&'static 
         "image/png" => Some("png"),
         "application/pdf" => Some("pdf"),
         _ => None,
+    }
+}
+
+/// Checks the file's leading bytes, since the declared type is client input.
+fn content_matches_type(bytes: &[u8], content_type: &str) -> bool {
+    match content_type {
+        "application/pdf" => bytes.starts_with(b"%PDF-"),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        _ => false,
     }
 }
 
@@ -399,10 +441,30 @@ pub async fn get_kyc_document(
             return error(StatusCode::UNAUTHORIZED, "Invalid wallet identity");
         };
         if caller != record.owner_address {
-            return error(
-                StatusCode::FORBIDDEN,
-                "You do not have access to this document",
-            );
+            // Every role may read the documents attached to its business.
+            let shared = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM businesses b \
+                 JOIN business_collaborators c ON c.business_id = b.id \
+                 WHERE c.wallet_address = $1 AND c.status = 'active' \
+                   AND b.registration_documents ? $2)",
+            )
+            .bind(&caller)
+            .bind(document_id.to_string())
+            .fetch_one(&state.db_pool)
+            .await;
+            match shared {
+                Ok(true) => {}
+                Ok(false) => {
+                    return error(
+                        StatusCode::FORBIDDEN,
+                        "You do not have access to this document",
+                    )
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "Failed to check business document access");
+                    return error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to load document");
+                }
+            }
         }
     }
 
@@ -448,6 +510,14 @@ mod tests {
         assert_eq!(content_type_from_filename("selfie.png"), Some("image/png"));
         assert_eq!(content_type_from_filename("photo.jpeg"), Some("image/jpeg"));
         assert_eq!(content_type_from_filename("notes.txt"), None);
+    }
+
+    #[test]
+    fn declared_types_must_match_the_contents() {
+        assert!(content_matches_type(b"%PDF-1.7", "application/pdf"));
+        assert!(content_matches_type(b"\x89PNG\r\n\x1a\n..", "image/png"));
+        assert!(!content_matches_type(b"<script>", "image/png"));
+        assert!(!content_matches_type(b"%PDF-1.7", "image/jpeg"));
     }
 
     #[test]

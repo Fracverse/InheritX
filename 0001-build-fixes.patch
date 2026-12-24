@@ -1,0 +1,82 @@
+diff --git a/backend/src/api.rs b/backend/src/api.rs
+index 093868c..051a86c 100644
+--- a/backend/src/api.rs
++++ b/backend/src/api.rs
+@@ -33,6 +33,7 @@ use crate::auth::{
+     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
+ };
+ use crate::business_assets;
++use crate::business_overview;
+ use crate::business_plan_activation;
+ use crate::business_succession;
+ use crate::cache::PlanCache;
+@@ -1921,20 +1922,22 @@ async fn create_business_succession_plan(
+     if !valid_business_succession_payload(&payload) {
+         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+     }
+-    for value in payload
+-        .get("assets")
+-        .and_then(serde_json::Value::as_array)
+-        .expect("validated assets")
+-    {
+-        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+-        };
+-        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
+-            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
+-            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+-        };
+-        if !eligible {
+-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
++    let Some(asset_ids) = succession_asset_ids(&payload, business_id) else {
++        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
++    };
++    match store_business_succession_plan(&state, &wallet, business_id, &asset_ids, &payload).await {
++        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
++        Ok(Err(ineligible)) => (
++            StatusCode::UNPROCESSABLE_ENTITY,
++            Json(serde_json::json!({
++                "error": "Some assets cannot be included in this plan",
++                "ineligible_assets": ineligible,
++            })),
++        )
++            .into_response(),
++        Err(e) => {
++            error!(business_id = %business_id, error = %e, "Failed to store succession plan");
++            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+         }
+     }
+ }
+diff --git a/backend/src/lib.rs b/backend/src/lib.rs
+index 86245ab..e577b70 100644
+--- a/backend/src/lib.rs
++++ b/backend/src/lib.rs
+@@ -4,6 +4,7 @@ pub mod api;
+ pub mod auth;
+ pub mod business_access;
+ pub mod business_assets;
++pub mod business_overview;
+ pub mod business_plan_activation;
+ pub mod business_succession;
+ pub mod business_succession_rules;
+diff --git a/backend/src/stellar_submit.rs b/backend/src/stellar_submit.rs
+index 4e311eb..94f910f 100644
+--- a/backend/src/stellar_submit.rs
++++ b/backend/src/stellar_submit.rs
+@@ -146,6 +146,16 @@ pub struct InvocationOutcome {
+     pub return_value: Option<ScVal>,
+ }
+ 
++/// What the RPC currently knows about a submitted transaction.
++#[derive(Debug, Clone)]
++pub enum TransactionLookup {
++    Succeeded(InvocationOutcome),
++    Failed(String),
++    NotFound {
++        oldest_ledger_close_time: Option<i64>,
++    },
++}
++
+ /// A transaction that was included in a ledger and succeeded.
+ #[derive(Debug, Clone)]
+ pub struct ConfirmedTransaction {

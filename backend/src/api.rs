@@ -21,6 +21,7 @@ use axum::{body::Body, http::header};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -32,6 +33,8 @@ use crate::auth::{
     optional_auth_middleware, signature_auth_middleware, Claims, UserContext,
 };
 use crate::business_assets;
+use crate::business_overview;
+use crate::business_plan_activation;
 use crate::cache::PlanCache;
 use crate::kyc_webhook::kyc_webhook_handler;
 #[cfg(feature = "metrics")]
@@ -39,12 +42,13 @@ use crate::metrics::{latency_middleware, metrics_handler};
 use crate::password;
 use crate::stellar_anchor::AnchorRegistry;
 use crate::stellar_submit::{StellarSubmitClient, StellarSubmitError};
+use crate::succession_lifecycle;
 use crate::ws::ws_handler;
 use crate::xdr::validate_transaction_xdr;
 use crate::yield_calculator;
 use crate::{
-    admin_ops, ai_optimization, business_access, kyc_documents, plan_documents, plan_ops,
-    will_documents,
+    admin_ops, ai_optimization, business_access, business_succession_rules, business_verification,
+    kyc_documents, plan_documents, plan_ops, will_documents,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -632,6 +636,33 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/admin/emergency/risk-override",
             post(admin_ops::set_risk_override),
         )
+        // Business ownership verification review (Issue #1310)
+        .route(
+            "/api/admin/business-verifications",
+            get(business_verification::list_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}",
+            get(business_verification::get_for_review),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/review",
+            post(business_verification::review_verification),
+        )
+        .route(
+            "/api/admin/business-verifications/{business_id}/documents/{document_id}/download",
+            get(business_verification::download_for_review),
+        )
+        // Succession execution orchestration (BE-BS-21)
+        .route(
+            "/api/admin/plans/{id}/execution",
+            get(crate::succession_execution::get_execution)
+                .post(crate::succession_execution::start_execution),
+        )
+        .route(
+            "/api/admin/plans/{id}/execution/reconcile",
+            post(crate::succession_execution::reconcile_execution),
+        )
         .route_layer(from_fn(jwt_auth_middleware));
 
     // Plan operations targeted by the frontend PlansAPI (Issue #1275).
@@ -866,10 +897,37 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     // enforce the caller's role within the business.
     let business_access_routes = Router::new()
         .route("/api/business-access", get(business_access::get_access))
-        .route("/api/businesses", post(business_access::create_business))
+        .route(
+            "/api/businesses",
+            get(crate::business_succession::list_business_profiles)
+                .post(business_access::create_business),
+        )
         .route(
             "/api/businesses/{id}",
-            put(business_access::update_business),
+            get(crate::business_succession::get_business_profile)
+                .put(business_access::update_business)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/business-profiles",
+            get(crate::business_succession::list_business_profiles)
+                .post(crate::business_succession::create_business_profile),
+        )
+        .route(
+            "/api/business-profiles/{id}",
+            get(crate::business_succession::get_business_profile)
+                .put(crate::business_succession::update_business_profile)
+                .patch(crate::business_succession::update_business_profile)
+                .delete(crate::business_succession::archive_business_profile),
+        )
+        .route(
+            "/api/businesses/{id}/overview",
+            get(business_overview::get_business),
+        )
+        .route(
+            "/api/business-succession/dashboard",
+            get(business_overview::get_dashboard),
         )
         .route(
             "/api/businesses/{id}/collaborators",
@@ -887,6 +945,31 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/businesses/{id}/collaborators/{collaborator_id}",
             delete(business_access::revoke_collaborator),
         )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/cancel",
+            post(succession_lifecycle::request_cancellation),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/cancel/confirm",
+            post(succession_lifecycle::confirm_cancellation),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/cancellations",
+            get(succession_lifecycle::cancellation_history),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/amendments",
+            get(succession_lifecycle::amendment_history)
+                .post(succession_lifecycle::propose_amendment),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/amendments/{amendment_id}/submit",
+            post(succession_lifecycle::submit_amendment),
+        )
+        .route(
+            "/api/businesses/{business_id}/succession-plans/{plan_id}/amendments/{amendment_id}/confirm",
+            post(succession_lifecycle::confirm_amendment),
+        )
         .route_layer(from_fn(signature_auth_middleware));
 
     // Business asset details. Wallet signature only; handlers enforce the
@@ -895,6 +978,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/businesses/{business_id}/assets",
             get(business_assets::list_business_assets).post(business_assets::create_business_asset),
+        )
+        .route(
+            "/api/businesses/{business_id}/assets/{asset_id}/valuations",
+            get(succession_lifecycle::asset_valuation_history)
+                .post(succession_lifecycle::record_asset_valuation),
         )
         .route(
             "/api/business-assets/{id}",
@@ -915,9 +1003,34 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         ))
         .route_layer(from_fn(signature_auth_middleware));
 
+    // Business ownership verification evidence. Wallet signature only; reviews
+    // are admin routes above.
+    let business_verification_routes = Router::new()
+        .route(
+            "/api/businesses/{business_id}/verification",
+            get(business_verification::get_verification),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents",
+            post(business_verification::upload_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/documents/{document_id}/download",
+            get(business_verification::download_document),
+        )
+        .route(
+            "/api/businesses/{business_id}/verification/submit",
+            post(business_verification::submit_verification),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            business_assets::MAX_ASSET_UPLOAD_BODY_BYTES,
+        ))
+        .route_layer(from_fn(signature_auth_middleware));
+
     let router = Router::new()
         .merge(user_routes)
         .merge(business_access_routes)
+        .merge(business_verification_routes)
         .merge(business_document_routes)
         .merge(business_asset_routes)
         .merge(admin_routes)
@@ -1570,6 +1683,11 @@ async fn create_business_succession_plan(
     if let Err(status) = authorize_business_draft_owner(&state, business_id, &wallet).await {
         return status.into_response();
     }
+    if let Some(rejection) =
+        business_succession_rules::submission_rejection(&state.db_pool, business_id, &payload).await
+    {
+        return rejection;
+    }
     if !valid_business_succession_payload(&payload) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
@@ -1631,6 +1749,53 @@ async fn create_business_succession_plan(
         Ok(plan) => Json(serde_json::json!({"id": plan.id, "status": plan.status})).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+    tx.commit().await?;
+    Ok(Ok(id))
+}
+
+/// The plan's assets, or `None` if there are none, any is malformed or
+/// repeated, or the plan was written for a different business.
+fn succession_asset_ids(payload: &serde_json::Value, business_id: Uuid) -> Option<Vec<Uuid>> {
+    if let Some(declared) = payload.get("businessId") {
+        if Uuid::parse_str(declared.as_str()?).ok()? != business_id {
+            return None;
+        }
+    }
+    let ids = payload
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .map(|id| Uuid::parse_str(id.as_str()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let unique: HashSet<_> = ids.iter().collect();
+    (!ids.is_empty() && unique.len() == ids.len()).then_some(ids)
+}
+
+/// Mirrors `validateSuccessors` in the frontend: a name, a relationship, a
+/// well-formed email and, when given, a valid Stellar account.
+fn valid_plan_successor(successor: &serde_json::Value) -> bool {
+    let text = |key: &str| {
+        successor
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+    };
+    let has_text = |key: &str, max| (1..=max).contains(&text(key).chars().count());
+    let email = text("email");
+    let valid_email = email.len() <= 254
+        && !email.contains(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && domain.split('.').all(|label| !label.is_empty())
+        });
+    let wallet = text("wallet");
+    has_text("name", 120)
+        && has_text("relationship", 100)
+        && valid_email
+        && (wallet.is_empty() || stellar_strkey::ed25519::PublicKey::from_string(wallet).is_ok())
 }
 
 fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
@@ -1647,19 +1812,14 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
         .get("condition")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|value| !value.is_empty());
-    let valid_successors = successors.iter().all(|item| {
-        item.get("name")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-            && item
-                .get("email")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|value| value.contains('@'))
-            && item
-                .get("allocation")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|value| (1..=100).contains(&value))
-    });
+    let valid_successors = successors.len() <= 10
+        && successors.iter().all(|item| {
+            valid_plan_successor(item)
+                && item
+                    .get("allocation")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|value| (1..=100).contains(&value))
+        });
     let total: i64 = successors
         .iter()
         .map(|item| {
@@ -1672,8 +1832,14 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
     let unique_emails = successors.iter().all(|item| {
         item.get("email")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|email| emails.insert(email.to_lowercase()))
+            .is_some_and(|email| emails.insert(email.trim().to_lowercase()))
     });
+    let mut wallets = HashSet::new();
+    let unique_wallets = successors
+        .iter()
+        .filter_map(|item| item.get("wallet")?.as_str().map(str::trim))
+        .filter(|wallet| !wallet.is_empty())
+        .all(|wallet| wallets.insert(wallet));
     let valid_guardians = payload
         .get("guardianCount")
         .and_then(serde_json::Value::as_u64)
@@ -1681,6 +1847,7 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
     !successors.is_empty()
         && valid_successors
         && unique_emails
+        && unique_wallets
         && valid_guardians
         && valid_condition
         && total == 100
@@ -1690,14 +1857,18 @@ fn valid_business_succession_payload(payload: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod business_succession_payload_tests {
-    use super::valid_business_succession_payload;
+    use super::{
+        succession_asset_ids, valid_business_succession_payload, valid_successor_input,
+        BusinessSuccessorInput,
+    };
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn accepts_complete_successor_allocations_and_conditions() {
         let payload = json!({"assets": ["asset-1"], "successors": [
-            {"name": "A", "email": "a@example.test", "allocation": 60},
-            {"name": "B", "email": "b@example.test", "allocation": 40}
+            {"name": "A", "email": "a@example.test", "relationship": "Partner", "allocation": 60},
+            {"name": "B", "email": "b@example.test", "relationship": "Partner", "allocation": 40}
         ], "condition": "owner_death", "guardianCount": 1});
         assert!(valid_business_succession_payload(&payload));
     }
@@ -1708,14 +1879,85 @@ mod business_succession_payload_tests {
             &json!({"assets": [], "successors": [], "condition": "owner_death"})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"bad","allocation":100}], "condition":"owner_death"})
+            &json!({"assets": [], "successors": [{"name":"A","email":"bad","relationship":"Partner","allocation":100}], "condition":"owner_death", "guardianCount":1})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":90}], "condition":"owner_death"})
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","relationship":"Partner","allocation":90}], "condition":"owner_death", "guardianCount":1})
         ));
         assert!(!valid_business_succession_payload(
-            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","allocation":50},{"name":"B","email":"A@b.test","allocation":50}], "condition":"owner_death", "guardianCount":1})
+            &json!({"assets": [], "successors": [{"name":"A","email":"a@b.test","relationship":"Partner","allocation":50},{"name":"B","email":"A@b.test","relationship":"Partner","allocation":50}], "condition":"owner_death", "guardianCount":1})
         ));
+    }
+
+    #[test]
+    fn validates_successor_details_and_stellar_wallets() {
+        let wallet = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let valid = BusinessSuccessorInput {
+            name: "Successor One".to_string(),
+            email: "successor@example.test".to_string(),
+            wallet_address: Some(wallet),
+            relationship: "child".to_string(),
+            allocation: 40,
+        };
+        assert!(valid_successor_input(&valid));
+        let invalid_wallet = BusinessSuccessorInput {
+            wallet_address: Some("not-a-stellar-address".to_string()),
+            ..valid.clone()
+        };
+        assert!(!valid_successor_input(&invalid_wallet));
+        let invalid_allocation = BusinessSuccessorInput {
+            allocation: 101,
+            ..valid
+        };
+        assert!(!valid_successor_input(&invalid_allocation));
+    }
+
+    #[test]
+    fn rejects_incomplete_malformed_or_duplicate_successors() {
+        let wallet = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        let plan = |first: serde_json::Value, second_wallet: &str| {
+            let mut a = json!({"name": "A", "email": "a@b.test", "wallet": wallet, "relationship": "Partner", "allocation": 50});
+            for (key, value) in first.as_object().unwrap() {
+                a[key] = value.clone();
+            }
+            json!({"assets": ["asset-1"], "condition": "owner_death", "guardianCount": 1, "successors": [
+                a, {"name": "B", "email": "b@b.test", "wallet": second_wallet, "relationship": "Child", "allocation": 50}
+            ]})
+        };
+        assert!(valid_business_succession_payload(&plan(json!({}), "")));
+        assert!(!valid_business_succession_payload(&plan(
+            json!({}),
+            &wallet
+        )));
+        for change in [
+            json!({"relationship": " "}),
+            json!({"name": ""}),
+            json!({"wallet": "GNOTAWALLET"}),
+            json!({"email": "a@b"}),
+            json!({"email": "a b@c.test"}),
+            json!({"email": " B@b.test "}),
+        ] {
+            assert!(
+                !valid_business_succession_payload(&plan(change.clone(), "")),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn asset_ids_must_be_present_unique_and_for_the_same_business() {
+        let business = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        let upper = asset.to_string().to_uppercase();
+        let ids = |payload| succession_asset_ids(&payload, business);
+        assert_eq!(
+            ids(json!({"businessId": business, "assets": [upper]})),
+            Some(vec![asset])
+        );
+        assert_eq!(ids(json!({"assets": [asset, upper]})), None);
+        assert_eq!(ids(json!({"assets": []})), None);
+        assert_eq!(ids(json!({"assets": ["asset-1"]})), None);
+        assert_eq!(ids(json!({"businessId": asset, "assets": [asset]})), None);
     }
 }
 

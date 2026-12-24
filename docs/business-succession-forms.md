@@ -40,6 +40,9 @@ const form = useValidatedSubmit({
 - Pass the state object itself as `values`, not a new object built on each render.
 - In a wizard, call the hook inside each step's own component, with `onSubmit`
   moving to the next step. Keep the values in the wizard so they survive navigation.
+- For a form that can be saved unfinished, use one `useValidatedSubmit` per action
+  over the same `values`, as `components/business/BusinessProfileForm.tsx` does with
+  `validateBusinessDraft` and `validateBusinessRegistration`.
 - `validateSuccessors` and `validateAllocations` take lists. Wrap them so that
   `values` has the matching key, for example
   `validate: (v) => validateSuccessors(v.successors)` with `{ successors }` state.

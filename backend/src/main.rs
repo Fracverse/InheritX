@@ -200,6 +200,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     worker_handles.push(inactivity_watchdog.start(shutdown_rx.clone()));
 
+    let succession_evaluator = Arc::new(
+        inheritx_backend::succession_lifecycle::SuccessionEvaluationWorker::new(db_pool.clone()),
+    );
+    worker_handles.push(succession_evaluator.start(shutdown_rx.clone()));
+
     let webhook_dispatcher = Arc::new(inheritx_backend::WebhookDispatcherService::new(
         db_pool.clone(),
     ));

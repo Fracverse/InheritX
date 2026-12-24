@@ -6,11 +6,16 @@
 //! simulation. Writes relay a wallet-signed transaction after confirming it
 //! invokes `deposit`/`withdraw` on the configured contract for the caller's own
 //! wallet, asset and amount. No pool state is fabricated in backend memory.
+//!
+//! A write is simulated before it is relayed, so contract errors are reported
+//! with their cause and cost no fee. It is recorded as `PENDING` before it is
+//! sent and only becomes `COMPLETED` or `FAILED` once the network says so.
+//! Sending the same signed transaction again returns its recorded outcome.
 
 use crate::api::AppState;
 use crate::auth::UserContext;
 use crate::stellar_submit::{
-    scval_bool_field, scval_u64_field, StellarSubmitClient, StellarSubmitError,
+    scval_bool_field, scval_u64_field, StellarSubmitClient, StellarSubmitError, TransactionLookup,
 };
 use axum::{
     extract::{Extension, Path, State},
@@ -32,7 +37,7 @@ use uuid::Uuid;
 /// Contract amounts are `u64` base units, exposed to clients as decimal strings.
 #[derive(Debug, Clone, Error)]
 pub enum LendingError {
-    #[error("lending contract is not configured (set SOROBAN_RPC_URL, STELLAR_SIGNER_SECRET and LENDING_CONTRACT_ID)")]
+    #[error("lending contract is not configured (set SOROBAN_RPC_URL, STELLAR_SIGNER_SECRET, INHERITANCE_CONTRACT_ID and LENDING_CONTRACT_ID)")]
     NotConfigured,
     #[error("lending asset is not configured (set LENDING_ASSET_ADDRESS)")]
     AssetNotConfigured,
@@ -67,7 +72,9 @@ fn contract_error_status(detail: &str) -> StatusCode {
     {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
-        StatusCode::BAD_GATEWAY
+        // The contract or the network turned the transaction down for a reason
+        // without a dedicated status, such as a failed token transfer.
+        StatusCode::UNPROCESSABLE_ENTITY
     }
 }
 
@@ -96,10 +103,19 @@ fn contract_error_detail(error: &StellarSubmitError) -> String {
     }
 }
 
+/// Separates a refusal by the contract or network from a failure to ask it.
 fn map_contract_error(error: &StellarSubmitError) -> LendingError {
+    let detail = contract_error_detail(error);
     match error {
         StellarSubmitError::NotConfigured => LendingError::NotConfigured,
-        other => LendingError::Contract(contract_error_detail(other)),
+        StellarSubmitError::Simulation(_)
+        | StellarSubmitError::Rejected(_)
+        | StellarSubmitError::TransactionFailed { .. } => {
+            // Simulation errors carry the host's whole event log after the
+            // first line.
+            LendingError::Contract(detail.lines().next().unwrap_or_default().to_string())
+        }
+        _ => LendingError::Unavailable(detail),
     }
 }
 
@@ -165,15 +181,11 @@ impl PoolSnapshot {
             .min(10_000)) as u32
     }
 
-    pub fn borrow_rate_bps(&self) -> u32 {
-        let variable =
-            (self.utilization_bps() as u64).saturating_mul(self.multiplier_bps as u64) / 10_000;
-        self.base_rate_bps.saturating_add(variable as u32)
-    }
-
     /// `supply_rate = borrow_rate * utilization * (1 - reserve_factor)`.
-    pub fn supply_rate_bps(&self) -> u32 {
-        let supply = (self.borrow_rate_bps() as u128)
+    /// `borrow_rate_bps` comes from the contract, which may use a configured
+    /// rate model instead of the pool's own base rate and multiplier.
+    pub fn supply_rate_bps(&self, borrow_rate_bps: u32) -> u32 {
+        let supply = (borrow_rate_bps as u128)
             .saturating_mul(self.utilization_bps() as u128)
             .saturating_mul((10_000u32.saturating_sub(self.reserve_factor_bps)) as u128)
             / (10_000u128 * 10_000u128);
@@ -250,7 +262,7 @@ pub fn inspect_lending_invocation(
     xdr: &str,
     contract_id: &str,
     action: &str,
-) -> Result<LendingInvocation, String> {
+) -> Result<(TransactionEnvelope, LendingInvocation), String> {
     let envelope = crate::xdr::validate_transaction_xdr(xdr).map_err(|e| e.to_string())?;
     let operations = match &envelope {
         TransactionEnvelope::TxV0(v0) => v0.tx.operations.as_slice(),
@@ -295,14 +307,15 @@ pub fn inspect_lending_invocation(
     if args.len() != 3 {
         return Err("signed transaction has unexpected arguments".to_string());
     }
-    Ok(LendingInvocation {
+    let invocation = LendingInvocation {
         depositor: strkey_of_scval(&args[0])
             .ok_or_else(|| "depositor argument is not a Stellar address".to_string())?,
         asset: strkey_of_scval(&args[1])
             .ok_or_else(|| "asset argument is not a Stellar address".to_string())?,
         amount: amount_of_scval(&args[2])
             .ok_or_else(|| "amount argument is not an unsigned integer".to_string())?,
-    })
+    };
+    Ok((envelope, invocation))
 }
 
 /// Shared read/write client bound to one lending contract and one asset pool.
@@ -360,11 +373,18 @@ impl LendingClient {
             .ok_or_else(|| LendingError::Unavailable("get_shares_of returned a non-u64".into()))
     }
 
-    pub async fn submit_signed(&self, xdr: &str) -> Result<Value, LendingError> {
-        self.submit
-            .submit(xdr)
+    /// Annual borrow rate the contract currently charges, in basis points.
+    pub async fn borrow_rate_bps(&self) -> Result<u32, LendingError> {
+        let value = self
+            .submit
+            .simulate_contract("get_current_interest_rate", vec![self.asset_scval.clone()])
             .await
-            .map_err(|e| map_contract_error(&e))
+            .map_err(|e| map_contract_error(&e))?;
+        amount_of_scval(&value)
+            .and_then(|rate| u32::try_from(rate).ok())
+            .ok_or_else(|| {
+                LendingError::Unavailable("get_current_interest_rate returned a non-u32".into())
+            })
     }
 }
 
@@ -380,13 +400,13 @@ pub struct PoolStateResponse {
     pub reserve_factor: f64,
 }
 
-impl From<&PoolSnapshot> for PoolStateResponse {
-    fn from(snapshot: &PoolSnapshot) -> Self {
+impl PoolStateResponse {
+    fn new(snapshot: &PoolSnapshot, borrow_rate_bps: u32) -> Self {
         Self {
             total_deposits: snapshot.total_deposits.to_string(),
             total_borrowed: snapshot.total_borrowed.to_string(),
             utilization_rate: f64::from(snapshot.utilization_bps()) / 100.0,
-            current_apy: f64::from(snapshot.supply_rate_bps()) / 100.0,
+            current_apy: f64::from(snapshot.supply_rate_bps(borrow_rate_bps)) / 100.0,
             reserve_factor: f64::from(snapshot.reserve_factor_bps) / 100.0,
         }
     }
@@ -456,6 +476,23 @@ fn parse_positive_u64(value: &str, label: &str) -> Result<u64, String> {
     Ok(parsed)
 }
 
+/// Earnings on the part of a position this API recorded. Shares obtained
+/// directly from the contract have no known cost, so they add nothing, and a
+/// position reduced outside the API has no usable cost basis at all.
+fn recorded_earnings(
+    snapshot: &PoolSnapshot,
+    onchain_shares: u64,
+    net_contributed: i128,
+    net_shares: i128,
+) -> i128 {
+    match u64::try_from(net_shares) {
+        Ok(tracked) if tracked <= onchain_shares => {
+            i128::from(snapshot.assets_for_shares(tracked)) - net_contributed
+        }
+        _ => 0,
+    }
+}
+
 /// Returns the amount a withdrawal would release, after contract-equivalent
 /// rounding and liquidity checks.
 fn withdrawal_amount(snapshot: &PoolSnapshot, shares: u64) -> Result<u64, &'static str> {
@@ -471,22 +508,6 @@ fn withdrawal_amount(snapshot: &PoolSnapshot, shares: u64) -> Result<u64, &'stat
         return Err("InsufficientLiquidity");
     }
     Ok(amount)
-}
-
-/// Confirms Horizon accepted and included the relayed wallet transaction.
-fn submitted_hash(result: &Value) -> Result<&str, LendingError> {
-    if result.get("successful").and_then(Value::as_bool) != Some(true) {
-        return Err(LendingError::Contract(
-            "transaction was not successful".to_string(),
-        ));
-    }
-    result
-        .get("hash")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            LendingError::Contract("Stellar network did not return a transaction hash".to_string())
-        })
 }
 
 /// Resolves the authenticated caller to a Stellar account strkey. Signature
@@ -506,8 +527,12 @@ pub async fn get_pool_state(State(state): State<Arc<AppState>>) -> Response {
         Ok(client) => client,
         Err(error) => return error.response(),
     };
-    match client.pool_state().await {
-        Ok(snapshot) => Json(PoolStateResponse::from(&snapshot)).into_response(),
+    let snapshot = match client.pool_state().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return error.response(),
+    };
+    match client.borrow_rate_bps().await {
+        Ok(rate) => Json(PoolStateResponse::new(&snapshot, rate)).into_response(),
         Err(error) => error.response(),
     }
 }
@@ -533,6 +558,8 @@ pub async fn get_user_shares(
         Err(error) => return error.response(),
     };
 
+    refresh_pending(&state, client, &address).await;
+
     let history = match sqlx::query_as::<_, LendingTransactionResponse>(
         r#"
         SELECT id,
@@ -556,11 +583,10 @@ pub async fn get_user_shares(
         Err(error) => return db_error("load lending history", error),
     };
 
-    let net_contributed: i64 = match sqlx::query_scalar(
+    let recorded: (String, String) = match sqlx::query_as(
         r#"
-        SELECT COALESCE(SUM(
-            CASE WHEN tx_type = 'DEPOSIT' THEN amount ELSE -amount END
-        ), 0)::BIGINT
+        SELECT COALESCE(SUM(CASE WHEN tx_type = 'DEPOSIT' THEN amount ELSE -amount END), 0)::text,
+               COALESCE(SUM(CASE WHEN tx_type = 'DEPOSIT' THEN shares ELSE -shares END), 0)::text
         FROM lending_transactions
         WHERE wallet_address = $1 AND asset = $2 AND status = 'COMPLETED'
         "#,
@@ -575,11 +601,12 @@ pub async fn get_user_shares(
     };
 
     let underlying = snapshot.assets_for_shares(shares);
-    let earnings = if net_contributed <= 0 && history.is_empty() {
-        0_i128
-    } else {
-        i128::from(underlying) - i128::from(net_contributed)
-    };
+    let earnings = recorded_earnings(
+        &snapshot,
+        shares,
+        recorded.0.parse().unwrap_or(0),
+        recorded.1.parse().unwrap_or(0),
+    );
 
     Json(UserLendingDataResponse {
         shares: shares.to_string(),
@@ -615,12 +642,12 @@ pub async fn deposit(
         Err(error) => return error.response(),
     };
 
-    let invocation = match inspect_lending_invocation(
+    let (envelope, invocation) = match inspect_lending_invocation(
         &request.signed_transaction,
         &client.contract_id,
         "deposit",
     ) {
-        Ok(invocation) => invocation,
+        Ok(inspected) => inspected,
         Err(message) => return bad_request(message),
     };
     if invocation.depositor != wallet {
@@ -636,6 +663,10 @@ pub async fn deposit(
     if invocation.amount != amount {
         return bad_request("amount does not match the signed transaction");
     }
+    let tx_hash = match replay(&state, client, &envelope).await {
+        Replay::New(tx_hash) => tx_hash,
+        Replay::Answered(response) => return response,
+    };
 
     let snapshot = match client.pool_state().await {
         Ok(snapshot) => snapshot,
@@ -649,32 +680,17 @@ pub async fn deposit(
             .into_response();
     }
 
-    let result = match client.submit_signed(&request.signed_transaction).await {
-        Ok(result) => result,
+    let shares = match client.preflight(&envelope).await {
+        Ok(shares) => shares,
         Err(error) => return error.response(),
     };
-    let tx_hash = match submitted_hash(&result) {
-        Ok(hash) => hash.to_string(),
-        Err(error) => return error.response(),
-    };
-    let shares = snapshot.shares_for_deposit(amount);
-    if let Err(error) = record_transaction(
-        &state,
-        &wallet,
-        client.asset(),
-        "DEPOSIT",
+    let operation = Operation {
+        tx_hash,
+        kind: OperationKind::Deposit,
         amount,
         shares,
-        &tx_hash,
-    )
-    .await
-    {
-        // The transaction is already on-chain; do not tell the client it failed.
-        tracing::error!(error = %error, tx_hash, "Failed to record lending deposit");
-    }
-
-    Json(json!({ "tx_hash": tx_hash, "shares": shares.to_string(), "status": "COMPLETED" }))
-        .into_response()
+    };
+    record_and_relay(&state, client, &wallet, operation, &envelope).await
 }
 
 /// POST /api/lending/withdraw
@@ -702,12 +718,12 @@ pub async fn withdraw(
         Err(error) => return error.response(),
     };
 
-    let invocation = match inspect_lending_invocation(
+    let (envelope, invocation) = match inspect_lending_invocation(
         &request.signed_transaction,
         &client.contract_id,
         "withdraw",
     ) {
-        Ok(invocation) => invocation,
+        Ok(inspected) => inspected,
         Err(message) => return bad_request(message),
     };
     if invocation.depositor != wallet {
@@ -723,6 +739,10 @@ pub async fn withdraw(
     if invocation.amount != shares {
         return bad_request("shares do not match the signed transaction");
     }
+    let tx_hash = match replay(&state, client, &envelope).await {
+        Replay::New(tx_hash) => tx_hash,
+        Replay::Answered(response) => return response,
+    };
 
     let snapshot = match client.pool_state().await {
         Ok(snapshot) => snapshot,
@@ -747,70 +767,341 @@ pub async fn withdraw(
         )
             .into_response();
     }
-    let amount = match withdrawal_amount(&snapshot, shares) {
-        Ok(amount) => amount,
-        Err(detail) => {
-            return (
-                contract_error_status(detail),
-                Json(json!({ "error": detail })),
-            )
-                .into_response()
-        }
-    };
-
-    let result = match client.submit_signed(&request.signed_transaction).await {
-        Ok(result) => result,
-        Err(error) => return error.response(),
-    };
-    let tx_hash = match submitted_hash(&result) {
-        Ok(hash) => hash.to_string(),
-        Err(error) => return error.response(),
-    };
-
-    if let Err(error) = record_transaction(
-        &state,
-        &wallet,
-        client.asset(),
-        "WITHDRAW",
-        amount,
-        shares,
-        &tx_hash,
-    )
-    .await
-    {
-        tracing::error!(error = %error, tx_hash, "Failed to record lending withdrawal");
+    if let Err(detail) = withdrawal_amount(&snapshot, shares) {
+        return LendingError::Contract(detail.to_string()).response();
     }
 
-    Json(json!({ "tx_hash": tx_hash, "amount": amount.to_string(), "status": "COMPLETED" }))
+    let amount = match client.preflight(&envelope).await {
+        Ok(amount) => amount,
+        Err(error) => return error.response(),
+    };
+    let operation = Operation {
+        tx_hash,
+        kind: OperationKind::Withdraw,
+        amount,
+        shares,
+    };
+    record_and_relay(&state, client, &wallet, operation, &envelope).await
+}
+
+// ── Relaying and tracking ─────────────────────────────────────────────────────
+
+/// How long an unknown transaction may still turn up before it is given up on.
+const PENDING_GRACE_SECS: i64 = 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationKind {
+    Deposit,
+    Withdraw,
+}
+
+impl OperationKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            OperationKind::Deposit => "DEPOSIT",
+            OperationKind::Withdraw => "WITHDRAW",
+        }
+    }
+}
+
+/// One wallet-signed pool operation. The side the caller did not choose is what
+/// the contract reported: shares minted, or the amount released.
+#[derive(Debug, Clone)]
+struct Operation {
+    tx_hash: String,
+    kind: OperationKind,
+    amount: u64,
+    shares: u64,
+}
+
+impl Operation {
+    /// Applies the contract's actual return value once the ledger has it.
+    fn settled_with(mut self, contract_result: Option<u64>) -> Self {
+        if let Some(value) = contract_result {
+            match self.kind {
+                OperationKind::Deposit => self.shares = value,
+                OperationKind::Withdraw => self.amount = value,
+            }
+        }
+        self
+    }
+
+    fn response(&self, status: StatusCode, state: &str) -> Response {
+        (
+            status,
+            Json(json!({
+                "tx_hash": self.tx_hash,
+                "amount": self.amount.to_string(),
+                "shares": self.shares.to_string(),
+                "status": state,
+            })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct OperationRow {
+    tx_hash: String,
+    tx_type: String,
+    amount: String,
+    shares: String,
+    status: String,
+    created_at: DateTime<Utc>,
+}
+
+impl OperationRow {
+    fn operation(&self) -> Operation {
+        Operation {
+            tx_hash: self.tx_hash.clone(),
+            kind: if self.tx_type == "DEPOSIT" {
+                OperationKind::Deposit
+            } else {
+                OperationKind::Withdraw
+            },
+            amount: self.amount.parse().unwrap_or(0),
+            shares: self.shares.parse().unwrap_or(0),
+        }
+    }
+}
+
+const OPERATION_COLUMNS: &str = "tx_hash, tx_type, amount::text AS amount, \
+     shares::text AS shares, status, created_at";
+
+impl LendingClient {
+    /// Runs the signed transaction through simulation and returns what the
+    /// contract would: shares for a deposit, the amount for a withdrawal.
+    async fn preflight(&self, envelope: &TransactionEnvelope) -> Result<u64, LendingError> {
+        let value = self
+            .submit
+            .simulate_signed(envelope)
+            .await
+            .map_err(|e| map_contract_error(&e))?;
+        amount_of_scval(&value)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                LendingError::Unavailable("the lending contract returned a non-u64".into())
+            })
+    }
+}
+
+enum Replay {
+    /// Not seen before; carries the transaction's hash.
+    New(String),
+    Answered(Response),
+}
+
+/// Answers a transaction that was already relayed from its record, so a client
+/// that lost the first response can safely repeat the request.
+async fn replay(
+    state: &Arc<AppState>,
+    client: &LendingClient,
+    envelope: &TransactionEnvelope,
+) -> Replay {
+    let tx_hash = match client.submit.signed_transaction_hash(envelope) {
+        Ok(tx_hash) => tx_hash,
+        Err(error) => return Replay::Answered(map_contract_error(&error).response()),
+    };
+    let row = sqlx::query_as::<_, OperationRow>(&format!(
+        "SELECT {OPERATION_COLUMNS} FROM lending_transactions WHERE tx_hash = $1"
+    ))
+    .bind(&tx_hash)
+    .fetch_optional(&state.db_pool)
+    .await;
+
+    match row {
+        Ok(None) => Replay::New(tx_hash),
+        Ok(Some(row)) => {
+            let operation = row.operation();
+            Replay::Answered(if row.status == "COMPLETED" {
+                operation.response(StatusCode::OK, "COMPLETED")
+            } else {
+                // Relaying again is harmless: the network includes a
+                // transaction once, and one it already refused fails again.
+                relay(state, client, operation, envelope).await
+            })
+        }
+        Err(error) => Replay::Answered(db_error("load the lending transaction", error)),
+    }
+}
+
+fn failed_response(tx_hash: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "error": "The transaction failed on the Stellar network. Nothing was moved.",
+            "tx_hash": tx_hash,
+            "status": "FAILED",
+        })),
+    )
         .into_response()
 }
 
-async fn record_transaction(
+/// Records the operation before relaying it: an operation that cannot be
+/// tracked must not be sent.
+async fn record_and_relay(
     state: &Arc<AppState>,
+    client: &LendingClient,
     wallet: &str,
-    asset: &str,
-    tx_type: &str,
-    amount: u64,
-    shares: u64,
-    tx_hash: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    operation: Operation,
+    envelope: &TransactionEnvelope,
+) -> Response {
+    let inserted = sqlx::query(
         r#"
         INSERT INTO lending_transactions
             (wallet_address, asset, tx_type, amount, shares, tx_hash, status)
-        VALUES ($1, $2, $3, $4, $5, $6, 'COMPLETED')
+        VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6, 'PENDING')
         ON CONFLICT (tx_hash) DO NOTHING
         "#,
     )
     .bind(wallet)
-    .bind(asset)
-    .bind(tx_type)
-    .bind(i64::try_from(amount).unwrap_or(i64::MAX))
-    .bind(i64::try_from(shares).unwrap_or(i64::MAX))
-    .bind(tx_hash)
+    .bind(client.asset())
+    .bind(operation.kind.as_str())
+    .bind(operation.amount.to_string())
+    .bind(operation.shares.to_string())
+    .bind(&operation.tx_hash)
     .execute(&state.db_pool)
-    .await?;
-    Ok(())
+    .await;
+    if let Err(error) = inserted {
+        return db_error("record the lending transaction", error);
+    }
+    relay(state, client, operation, envelope).await
+}
+
+/// Sends the transaction and waits for the ledger. An outcome that cannot be
+/// established yet is reported as `PENDING`, never as a failure.
+async fn relay(
+    state: &Arc<AppState>,
+    client: &LendingClient,
+    operation: Operation,
+    envelope: &TransactionEnvelope,
+) -> Response {
+    let tx_hash = operation.tx_hash.clone();
+    match client.submit.send_signed(envelope, &tx_hash).await {
+        Ok(()) => {}
+        Err(StellarSubmitError::TransactionFailed { detail, .. }) => {
+            // Also the answer for a transaction that is already in a ledger.
+            return match client.submit.lookup_transaction(&tx_hash).await {
+                Ok(TransactionLookup::Succeeded(outcome)) => {
+                    let result = outcome.return_value.as_ref().and_then(amount_of_scval);
+                    complete(state, operation.settled_with(result)).await
+                }
+                Ok(_) => {
+                    tracing::warn!(tx_hash, detail, "Lending transaction was refused");
+                    fail(state, &tx_hash).await;
+                    failed_response(&tx_hash)
+                }
+                Err(_) => operation.response(StatusCode::ACCEPTED, "PENDING"),
+            };
+        }
+        // Explicitly not accepted. The record stays pending, so sending the
+        // same transaction again retries it.
+        Err(StellarSubmitError::Rpc(detail)) => {
+            return LendingError::Unavailable(detail).response()
+        }
+        // The request may or may not have arrived.
+        Err(error) => {
+            tracing::warn!(error = %error, tx_hash, "Lending transaction status is unknown");
+            return operation.response(StatusCode::ACCEPTED, "PENDING");
+        }
+    }
+
+    match client.submit.await_signed(&tx_hash).await {
+        Ok(outcome) => {
+            let result = outcome.return_value.as_ref().and_then(amount_of_scval);
+            complete(state, operation.settled_with(result)).await
+        }
+        Err(StellarSubmitError::TransactionFailed { detail, .. }) => {
+            tracing::warn!(tx_hash, detail, "Lending transaction failed on-chain");
+            fail(state, &tx_hash).await;
+            failed_response(&tx_hash)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, tx_hash, "Lending transaction is not confirmed yet");
+            operation.response(StatusCode::ACCEPTED, "PENDING")
+        }
+    }
+}
+
+async fn complete(state: &Arc<AppState>, operation: Operation) -> Response {
+    if let Err(error) = sqlx::query(
+        "UPDATE lending_transactions \
+         SET status = 'COMPLETED', amount = $2::numeric, shares = $3::numeric WHERE tx_hash = $1",
+    )
+    .bind(&operation.tx_hash)
+    .bind(operation.amount.to_string())
+    .bind(operation.shares.to_string())
+    .execute(&state.db_pool)
+    .await
+    {
+        // It is on-chain; the record stays pending and is settled on the next read.
+        tracing::error!(error = %error, tx_hash = operation.tx_hash, "Failed to settle lending record");
+    }
+    operation.response(StatusCode::OK, "COMPLETED")
+}
+
+async fn fail(state: &Arc<AppState>, tx_hash: &str) {
+    if let Err(error) =
+        sqlx::query("UPDATE lending_transactions SET status = 'FAILED' WHERE tx_hash = $1")
+            .bind(tx_hash)
+            .execute(&state.db_pool)
+            .await
+    {
+        tracing::error!(error = %error, tx_hash, "Failed to mark lending record as failed");
+    }
+}
+
+/// Settles the wallet's pending records from the network. Best effort: a record
+/// that cannot be checked now simply stays pending.
+async fn refresh_pending(state: &Arc<AppState>, client: &LendingClient, wallet: &str) {
+    let rows = match sqlx::query_as::<_, OperationRow>(&format!(
+        "SELECT {OPERATION_COLUMNS} FROM lending_transactions \
+         WHERE wallet_address = $1 AND asset = $2 AND status = 'PENDING' \
+         ORDER BY created_at LIMIT 10"
+    ))
+    .bind(wallet)
+    .bind(client.asset())
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(error = %error, "Failed to load pending lending records");
+            return;
+        }
+    };
+
+    for row in rows {
+        match client.submit.lookup_transaction(&row.tx_hash).await {
+            Ok(TransactionLookup::Succeeded(outcome)) => {
+                let result = outcome.return_value.as_ref().and_then(amount_of_scval);
+                complete(state, row.operation().settled_with(result)).await;
+            }
+            Ok(TransactionLookup::Failed(_)) => fail(state, &row.tx_hash).await,
+            Ok(TransactionLookup::NotFound {
+                oldest_ledger_close_time,
+            }) => {
+                if never_landed(row.created_at, Utc::now(), oldest_ledger_close_time) {
+                    fail(state, &row.tx_hash).await;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to check a pending lending transaction");
+                return;
+            }
+        }
+    }
+}
+
+/// Absence only proves a transaction never landed when it had ample time to and
+/// the RPC's history reaches back to when it was sent.
+fn never_landed(
+    sent_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    oldest_ledger_close_time: Option<i64>,
+) -> bool {
+    (now - sent_at).num_seconds() > PENDING_GRACE_SECS
+        && oldest_ledger_close_time.is_some_and(|oldest| oldest < sent_at.timestamp())
 }
 
 #[cfg(test)]
@@ -877,8 +1168,9 @@ mod tests {
         assert_eq!(snapshot.total_deposits, 10_000);
         assert_eq!(snapshot.total_shares, 9_000);
         assert_eq!(snapshot.utilization_bps(), 5_000);
-        assert_eq!(snapshot.borrow_rate_bps(), 1_100);
-        assert_eq!(snapshot.supply_rate_bps(), 495);
+        assert_eq!(snapshot.supply_rate_bps(1_100), 495);
+        // A steeper rate from the contract's rate model carries through.
+        assert_eq!(snapshot.supply_rate_bps(4_000), 1_800);
         assert!(!snapshot.is_paused);
     }
 
@@ -973,13 +1265,43 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_successful_submitted_transaction() {
-        let accepted = json!({ "successful": true, "hash": "abc123" });
-        assert_eq!(submitted_hash(&accepted).unwrap(), "abc123");
-        let failed = json!({ "successful": false, "hash": "abc123" });
-        assert!(submitted_hash(&failed).is_err());
-        let missing = json!({ "successful": true });
-        assert!(submitted_hash(&missing).is_err());
+    fn contract_refusals_differ_from_an_unreachable_network() {
+        let refused = map_contract_error(&StellarSubmitError::Simulation(
+            "HostError: Error(Contract, #9)\nEvent log (newest first): ...".to_string(),
+        ));
+        assert_eq!(
+            refused.response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!refused.to_string().contains("Event log"));
+
+        let unreachable = map_contract_error(&StellarSubmitError::Network("refused".to_string()));
+        assert_eq!(unreachable.response().status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn earnings_cover_only_the_recorded_part_of_a_position() {
+        let snapshot = snapshot(1_200, 1_000, 0);
+        // 100 shares bought for 100 are now worth 120.
+        assert_eq!(recorded_earnings(&snapshot, 100, 100, 100), 20);
+        // Another 400 shares came from outside the API.
+        assert_eq!(recorded_earnings(&snapshot, 500, 100, 100), 20);
+        // Shares were withdrawn outside the API: no cost basis is left.
+        assert_eq!(recorded_earnings(&snapshot, 50, 100, 100), 0);
+        assert_eq!(recorded_earnings(&snapshot, 500, 0, 0), 0);
+        // Fully withdrawn through the API at a profit.
+        assert_eq!(recorded_earnings(&snapshot, 0, -20, 0), 20);
+    }
+
+    #[test]
+    fn a_missing_transaction_is_only_failed_when_absence_is_conclusive() {
+        let now = Utc::now();
+        let long_ago = now - chrono::Duration::hours(3);
+        let covered = Some(long_ago.timestamp() - 60);
+        assert!(never_landed(long_ago, now, covered));
+        assert!(!never_landed(now, now, covered));
+        assert!(!never_landed(long_ago, now, Some(now.timestamp())));
+        assert!(!never_landed(long_ago, now, None));
     }
 
     #[test]
