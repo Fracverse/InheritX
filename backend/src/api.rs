@@ -108,6 +108,14 @@ pub struct PlanQuery {
     pub beneficiary: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuccessionPlanListQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub owner: Option<String>,
+}
+
 /// Query filters accepted by `GET /api/analytics/plan-statistics`. All
 /// filters are optional and apply to every metric in the response, including
 /// the locked-value-by-asset breakdown.
@@ -574,130 +582,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/businesses/{business_id}/succession-plans",
-            get(crate::business_succession::list_business_succession_plans)
-                .post(create_business_succession_plan),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession/overview",
-            get(crate::business_succession::get_business_succession_overview),
+            get(list_business_succession_plans).post(create_business_succession_plan),
         )
         .route(
             "/api/businesses/{business_id}/succession-plans/{plan_id}",
-            get(crate::business_succession::get_business_succession_plan),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/transition",
-            post(crate::business_succession::transition_business_succession_plan),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/guardians",
-            get(crate::business_succession::list_business_succession_guardians)
-                .post(crate::business_succession::add_business_succession_guardian),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/guardians/{guardian_id}",
-            put(crate::business_succession::update_business_succession_guardian)
-                .delete(crate::business_succession::remove_business_succession_guardian),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/approval-requests",
-            post(crate::business_succession::create_business_succession_approval_request),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/approvals",
-            get(crate::business_succession::list_business_succession_approvals)
-                .post(crate::business_succession::record_business_succession_approval),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/proof-of-life",
-            put(crate::business_succession::link_business_succession_proof_of_life),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/check-ins",
-            get(crate::business_succession::list_business_succession_check_ins)
-                .post(crate::business_succession::record_business_succession_check_in),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/successors",
-            get(list_business_successors).post(create_business_successor),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}",
-            put(update_business_successor).delete(remove_business_successor),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}/invite",
-            post(invite_business_successor),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/successors/{successor_id}/invitations",
-            get(list_successor_invitations).delete(revoke_successor_invitation),
-        )
-        .route("/api/succession-invitations/respond", post(respond_to_successor_invitation))
-        .route("/api/succession-invitations", get(list_recipient_invitations))
-        .route("/api/succession-invitations/{token}", get(get_recipient_invitation))
-        .route(
-            "/api/businesses/{business_id}/succession-review",
-            get(business_plan_activation::review_draft),
-        )
-        .route(
-            "/api/business-succession-plans/{plan_id}",
-            get(business_plan_activation::get_plan),
-        )
-        .route(
-            "/api/business-succession-plans/{plan_id}/activate",
-            post(business_plan_activation::activate_plan),
-        )
-        .route(
-            "/api/business-succession-plans/{plan_id}/withdraw",
-            post(business_plan_activation::withdraw_plan),
-        )
-        // Transaction tracking endpoints (Issue #1357 BE-BS-22)
-        .route(
-            "/api/businesses/{business_id}/succession/transactions",
-            get(crate::business_succession::list_business_transactions),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/transactions",
-            get(crate::business_succession::list_plan_transactions),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession/transactions/{transaction_id}",
-            get(crate::business_succession::get_transaction),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession/transactions/{transaction_id}/reconcile",
-            post(crate::business_succession::reconcile_transaction),
-        )
-        // Receipt generation endpoints (Issue #1358 BE-BS-23)
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts/onchain",
-            post(crate::business_succession::generate_onchain_receipt),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts/offchain",
-            post(crate::business_succession::generate_offchain_receipt),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/receipts",
-            get(crate::business_succession::list_plan_receipts),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession/receipts/{receipt_id}",
-            get(crate::business_succession::get_receipt),
-        )
-        // Asset eligibility validation endpoints (Issue #1343 BE-BS-21)
-        .route(
-            "/api/businesses/{business_id}/assets/{asset_id}/eligibility",
-            get(crate::business_succession::check_asset_eligibility),
-        )
-        .route(
-            "/api/businesses/{business_id}/assets/eligibility/batch",
-            post(crate::business_succession::check_multiple_assets_eligibility),
-        )
-        .route(
-            "/api/businesses/{business_id}/succession-plans/{plan_id}/assets/revalidate",
-            post(crate::business_succession::revalidate_plan_assets),
+            get(get_business_succession_plan).put(update_business_succession_plan),
         )
         .route("/api/genetic/{plan_id}/upload", post(upload_genetic_data))
         .route("/api/genetic/{plan_id}", get(get_genetic_data))
@@ -1481,525 +1370,302 @@ async fn delete_business_succession_draft(
     }
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-struct BusinessSuccessor {
-    id: Uuid,
-    plan_id: Uuid,
-    name: String,
-    email: String,
-    wallet_address: Option<String>,
-    relationship: String,
-    allocation: i32,
-    status: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct BusinessSuccessorInput {
-    name: String,
-    email: String,
-    wallet_address: Option<String>,
-    relationship: String,
-    allocation: i16,
-}
-
-fn valid_successor_input(input: &BusinessSuccessorInput) -> bool {
-    let email = input.email.trim();
-    let valid_email = email.split_once('@').is_some_and(|(local, domain)| {
-        !local.is_empty()
-            && domain.contains('.')
-            && !domain.starts_with('.')
-            && !domain.ends_with('.')
-            && !email.chars().any(char::is_whitespace)
-    });
-    input.name.trim().len() <= 160
-        && !input.name.trim().is_empty()
-        && input.relationship.trim().len() <= 100
-        && !input.relationship.trim().is_empty()
-        && email.len() <= 320
-        && valid_email
-        && input.allocation > 0
-        && input.allocation <= 100
-        && input.wallet_address.as_deref().is_none_or(|wallet| {
-            stellar_strkey::ed25519::PublicKey::from_string(wallet.trim()).is_ok()
-        })
-}
-
-async fn authorize_succession_plan_owner(
-    state: &AppState,
-    business_id: Uuid,
-    plan_id: Uuid,
-    wallet: &str,
-) -> Result<(), StatusCode> {
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM business_succession_plans p \
-         JOIN business_collaborators c ON c.business_id = p.business_id \
-         WHERE p.id = $1 AND p.business_id = $2 AND p.owner_wallet = $3 \
-         AND c.wallet_address = $3 AND c.role = 'owner' AND c.status = 'active')",
+async fn list_business_succession_plans(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(business_id): Path<Uuid>,
+    Query(query): Query<SuccessionPlanListQuery>,
+) -> Response {
+    if authorize_business_draft_owner(
+        &state,
+        business_id,
+        &caller_wallet_for(ctx).unwrap_or_default(),
     )
-    .bind(plan_id)
-    .bind(business_id)
-    .bind(wallet)
-    .fetch_one(&state.db_pool)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if allowed {
-        Ok(())
-    } else {
-        Err(StatusCode::FORBIDDEN)
-    }
-}
-
-async fn list_business_successors(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    match sqlx::query_as::<_, BusinessSuccessor>(
-        "SELECT id, plan_id, name, email, wallet_address, relationship, allocation_bps / 100 AS allocation, status, created_at, updated_at \
-         FROM business_succession_successors WHERE plan_id = $1 AND status <> 'removed' ORDER BY created_at, id",
-    )
-    .bind(plan_id)
-    .fetch_all(&state.db_pool)
-    .await
-    {
-        Ok(rows) => Json(rows).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-async fn create_business_successor(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
-    Json(input): Json<BusinessSuccessorInput>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    if !valid_successor_input(&input) {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    }
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let created = sqlx::query_as::<_, BusinessSuccessor>(
-        "INSERT INTO business_succession_successors(business_id, plan_id, name, email, wallet_address, relationship, allocation_bps) \
-         VALUES ($1, $2, $3, lower($4), $5, $6, $7) \
-         RETURNING id, plan_id, name, email, wallet_address, relationship, allocation_bps / 100 AS allocation, status, created_at, updated_at",
-    )
-    .bind(business_id)
-    .bind(plan_id)
-    .bind(input.name.trim())
-    .bind(input.email.trim())
-    .bind(input.wallet_address.as_deref().map(str::trim))
-    .bind(input.relationship.trim())
-    .bind(i32::from(input.allocation) * 100)
-    .fetch_one(&mut *tx)
-    .await;
-    let created = match created {
-        Ok(created) => created,
-        Err(err)
-            if err
-                .as_database_error()
-                .and_then(|db| db.code())
-                .is_some_and(|code| code == "23505") =>
-        {
-            return StatusCode::CONFLICT.into_response();
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, 'created')")
-        .bind(plan_id).bind(created.id).bind(&wallet).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    (StatusCode::CREATED, Json(created)).into_response()
-}
-
-async fn update_business_successor(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id, successor_id)): Path<(Uuid, Uuid, Uuid)>,
-    Json(input): Json<BusinessSuccessorInput>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    if !valid_successor_input(&input) {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    }
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let updated = sqlx::query_as::<_, BusinessSuccessor>(
-        "UPDATE business_succession_successors SET name = $3, email = lower($4), wallet_address = $5, \
-         relationship = $6, allocation_bps = $7, status = CASE WHEN status = 'invited' THEN 'pending' ELSE status END, updated_at = now() \
-         WHERE id = $1 AND plan_id = $2 AND status <> 'removed' \
-         RETURNING id, plan_id, name, email, wallet_address, relationship, allocation_bps / 100 AS allocation, status, created_at, updated_at",
-    )
-    .bind(successor_id).bind(plan_id).bind(input.name.trim()).bind(input.email.trim())
-    .bind(input.wallet_address.as_deref().map(str::trim)).bind(input.relationship.trim()).bind(i32::from(input.allocation) * 100)
-    .fetch_optional(&mut *tx).await;
-    let updated = match updated {
-        Ok(Some(updated)) => updated,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(err)
-            if err
-                .as_database_error()
-                .and_then(|db| db.code())
-                .is_some_and(|code| code == "23505") =>
-        {
-            return StatusCode::CONFLICT.into_response();
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if sqlx::query("UPDATE business_succession_invitations SET status = 'revoked' WHERE successor_id = $1 AND status = 'pending'")
-        .bind(successor_id).execute(&mut *tx).await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    if sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, 'updated')")
-        .bind(plan_id).bind(successor_id).bind(&wallet).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    Json(updated).into_response()
-}
-
-async fn remove_business_successor(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id, successor_id)): Path<(Uuid, Uuid, Uuid)>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let result = sqlx::query("UPDATE business_succession_successors SET status = 'removed', updated_at = now() WHERE id = $1 AND plan_id = $2 AND status <> 'removed'")
-        .bind(successor_id).bind(plan_id).execute(&mut *tx).await;
-    match result {
-        Ok(result) if result.rows_affected() == 1 => {}
-        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-    if sqlx::query("UPDATE business_succession_invitations SET status = 'revoked' WHERE successor_id = $1 AND status = 'pending'")
-        .bind(successor_id).execute(&mut *tx).await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    if sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, 'removed')")
-        .bind(plan_id).bind(successor_id).bind(&wallet).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-#[derive(Debug, Serialize, sqlx::FromRow)]
-struct SuccessorInvitationSummary {
-    id: Uuid,
-    status: String,
-    expires_at: DateTime<Utc>,
-    responded_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-}
-
-async fn invite_business_successor(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id, successor_id)): Path<(Uuid, Uuid, Uuid)>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    let successor = match sqlx::query_as::<_, (String, String)>(
-        "SELECT name, email FROM business_succession_successors WHERE id = $1 AND plan_id = $2 AND status <> 'removed'",
-    )
-    .bind(successor_id)
-    .bind(plan_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let token = crate::email::generate_verification_token();
-    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if sqlx::query("UPDATE business_succession_invitations SET status = 'revoked' WHERE successor_id = $1 AND status = 'pending'")
-        .bind(successor_id).execute(&mut *tx).await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    let invitation_id = match sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO business_succession_invitations(successor_id, token_hash, expires_at) \
-         VALUES ($1, $2, now() + interval '7 days') RETURNING id",
-    )
-    .bind(successor_id)
-    .bind(token_hash)
-    .fetch_one(&mut *tx)
-    .await
-    {
-        Ok(id) => id,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if sqlx::query("UPDATE business_succession_successors SET status = 'invited', updated_at = now() WHERE id = $1")
-        .bind(successor_id).execute(&mut *tx).await.is_err()
-        || sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, 'invited')")
-            .bind(plan_id).bind(successor_id).bind(&wallet).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    {
-        let _ = sqlx::query("UPDATE business_succession_invitations SET status = 'revoked' WHERE id = $1")
-            .bind(invitation_id).execute(&state.db_pool).await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    if crate::email::send_successor_invitation(&successor.1, &successor.0, &token, plan_id)
-        .await
-        .is_err()
-    {
-        let _ = sqlx::query(
-            "UPDATE business_succession_invitations SET status = 'revoked' WHERE id = $1",
-        )
-        .bind(invitation_id)
-        .execute(&state.db_pool)
-        .await;
-        let _ = sqlx::query("UPDATE business_succession_successors SET status = 'pending' WHERE id = $1 AND status = 'invited'")
-            .bind(successor_id).execute(&state.db_pool).await;
-        return StatusCode::BAD_GATEWAY.into_response();
-    }
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({"id": invitation_id, "status": "pending", "expires_in_days": 7})),
-    )
-        .into_response()
-}
-
-async fn list_successor_invitations(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id, successor_id)): Path<(Uuid, Uuid, Uuid)>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    match sqlx::query_as::<_, SuccessorInvitationSummary>(
-        "SELECT i.id, i.status, i.expires_at, i.responded_at, i.created_at \
-         FROM business_succession_invitations i JOIN business_succession_successors s ON s.id = i.successor_id \
-         WHERE i.successor_id = $1 AND s.plan_id = $2 ORDER BY i.created_at DESC",
-    )
-    .bind(successor_id)
-    .bind(plan_id)
-    .fetch_all(&state.db_pool)
-    .await
-    {
-        Ok(rows) => Json(rows).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-async fn revoke_successor_invitation(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Path((business_id, plan_id, successor_id)): Path<(Uuid, Uuid, Uuid)>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if let Err(status) =
-        authorize_succession_plan_owner(&state, business_id, plan_id, &wallet).await
-    {
-        return status.into_response();
-    }
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let revoked = sqlx::query("UPDATE business_succession_invitations SET status = 'revoked' WHERE successor_id = $1 AND status = 'pending'")
-        .bind(successor_id).execute(&mut *tx).await;
-    match revoked {
-        Ok(result) if result.rows_affected() > 0 => {}
-        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-    if sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, 'invitation_revoked')")
-        .bind(plan_id).bind(successor_id).bind(&wallet).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct InvitationResponseInput {
-    token: String,
-    action: String,
-}
-
-async fn respond_to_successor_invitation(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<UserContext>,
-    Json(input): Json<InvitationResponseInput>,
-) -> Response {
-    let wallet = match business_access::caller_wallet(&ctx) {
-        Ok(wallet) => wallet,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-    if input.token.len() != 64 || !input.token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let next = match input.action.as_str() {
-        "accept" => "accepted",
-        "decline" => "declined",
-        _ => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let token_hash = hex::encode(Sha256::digest(input.token.as_bytes()));
-    let mut tx = match state.db_pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let invitation = sqlx::query_as::<_, (Uuid, Uuid, Option<String>)>(
-        "SELECT i.id, s.plan_id, s.wallet_address FROM business_succession_invitations i \
-         JOIN business_succession_successors s ON s.id = i.successor_id \
-         WHERE i.token_hash = $1 AND i.status = 'pending' AND i.expires_at > now() FOR UPDATE OF i",
-    )
-    .bind(token_hash)
-    .fetch_optional(&mut *tx)
-    .await;
-    let (invitation_id, plan_id, successor_wallet) = match invitation {
-        Ok(Some(row)) => row,
-        Ok(None) => return StatusCode::GONE.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if successor_wallet
-        .as_deref()
-        .is_some_and(|expected| expected != wallet)
+    .is_err()
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let result = sqlx::query("UPDATE business_succession_invitations SET status = $2, responded_at = now() WHERE id = $1 AND status = 'pending'")
-        .bind(invitation_id).bind(next).execute(&mut *tx).await;
-    if !matches!(result, Ok(ref result) if result.rows_affected() == 1) {
-        return StatusCode::GONE.into_response();
-    }
-    let successor_id = match sqlx::query_scalar::<_, Uuid>(
-        "UPDATE business_succession_successors SET status = $2, updated_at = now() \
-         WHERE id = (SELECT successor_id FROM business_succession_invitations WHERE id = $1) RETURNING id",
+    let page = query.page.unwrap_or(1).max(1);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1).saturating_mul(limit);
+    let owner = query.owner.as_deref();
+    match crate::succession_plans::SuccessionPlanRepository::list_filtered(
+        &state.db_pool,
+        business_id,
+        query.status.as_deref(),
+        owner,
+        limit,
+        offset,
     )
-    .bind(invitation_id).bind(next).fetch_one(&mut *tx).await {
-        Ok(id) => id, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if sqlx::query("INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) VALUES ($1, $2, $3, $4)")
-        .bind(plan_id).bind(successor_id).bind(&wallet).bind(next).execute(&mut *tx).await.is_err()
-        || tx.commit().await.is_err()
-    { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
-    Json(serde_json::json!({"status": next})).into_response()
+    .await
+    {
+        Ok((plans, total)) => Json(serde_json::json!({
+            "status": "ok",
+            "data": plans,
+            "pagination": {
+                "page": page,
+                "limit": limit,
+                "total": total,
+                "total_pages": ((total + limit - 1) / limit).max(1)
+            }
+        }))
+        .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
-async fn list_recipient_invitations(
+fn caller_wallet_for(ctx: UserContext) -> Result<String, ()> {
+    business_access::caller_wallet(&ctx).map_err(|_| ())
+}
+
+async fn get_business_succession_plan(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
     let wallet = match business_access::caller_wallet(&ctx) {
         Ok(wallet) => wallet,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
-    match sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-            'id', i.id, 'status', CASE WHEN i.status = 'pending' AND i.expires_at <= now() THEN 'expired' ELSE i.status END,\
-            'expires_at', i.expires_at, 'created_at', i.created_at, 'business', b.name,\
-            'owner_wallet', p.owner_wallet, 'successor_name', s.name, 'allocation_bps', s.allocation_bps,\
-            'assets', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'category', a.category) ORDER BY a.name)\
-                FROM jsonb_array_elements_text(COALESCE(p.configuration->'assets', '[]'::jsonb)) AS configured(asset_id)\
-                JOIN business_assets a ON a.id::text = configured.asset_id AND a.business_id = p.business_id), '[]'::jsonb)\
-        ) ORDER BY i.expires_at, i.created_at), '[]'::jsonb)\
-         FROM business_succession_invitations i\
-         JOIN business_succession_successors s ON s.id = i.successor_id\
-         JOIN business_succession_plans p ON p.id = s.plan_id\
-         JOIN businesses b ON b.id = p.business_id\
-         WHERE s.wallet_address = $1 AND s.status <> 'removed' AND i.status = 'pending' AND i.expires_at > now()",
-    )
-    .bind(wallet)
-    .fetch_one(&state.db_pool)
-    .await
+    if authorize_business_draft_owner(&state, business_id, &wallet)
+        .await
+        .is_err()
     {
-        Ok(invitations) => Json(invitations).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(plan) =
+        crate::succession_plans::SuccessionPlanRepository::get(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if plan.business_id != business_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let successors =
+        crate::succession_plans::SuccessionPlanRepository::list_successors(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .unwrap_or_default();
+    let approvals =
+        crate::succession_plans::SuccessionPlanRepository::list_approvals(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .unwrap_or_default();
+    let allocations = crate::succession_plans::SuccessionPlanRepository::list_allocations(
+        &state.db_pool,
+        plan_id,
+    )
+    .await
+    .ok()
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "status": "ok",
+        "data": {
+            "plan": plan,
+            "successors": successors,
+            "approvals": approvals,
+            "allocations": allocations
+        }
+    }))
+    .into_response()
 }
 
-async fn get_recipient_invitation(
+async fn update_business_succession_plan(
     State(state): State<Arc<AppState>>,
-    Path(token): Path<String>,
+    Extension(ctx): Extension<UserContext>,
+    Path((business_id, plan_id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<serde_json::Value>,
 ) -> Response {
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-    match sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT jsonb_build_object(\
-            'id', i.id, 'status', CASE WHEN i.status = 'pending' AND i.expires_at <= now() THEN 'expired' ELSE i.status END,\
-            'expires_at', i.expires_at, 'responded_at', i.responded_at, 'business', b.name,\
-            'owner_wallet', p.owner_wallet, 'successor_name', s.name, 'successor_email', s.email,\
-            'allocation_bps', s.allocation_bps, 'condition', p.configuration->'condition',\
-            'assets', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'category', a.category) ORDER BY a.name)\
-                FROM jsonb_array_elements_text(COALESCE(p.configuration->'assets', '[]'::jsonb)) AS configured(asset_id)\
-                JOIN business_assets a ON a.id::text = configured.asset_id AND a.business_id = p.business_id), '[]'::jsonb)\
-        )\
-         FROM business_succession_invitations i\
-         JOIN business_succession_successors s ON s.id = i.successor_id\
-         JOIN business_succession_plans p ON p.id = s.plan_id\
-         JOIN businesses b ON b.id = p.business_id\
-         WHERE i.token_hash = $1",
-    )
-    .bind(token_hash)
-    .fetch_optional(&state.db_pool)
-    .await
+    let wallet = match business_access::caller_wallet(&ctx) {
+        Ok(wallet) => wallet,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if authorize_business_draft_owner(&state, business_id, &wallet)
+        .await
+        .is_err()
     {
-        Ok(Some(invitation)) => Json(invitation).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(existing) =
+        crate::succession_plans::SuccessionPlanRepository::get(&state.db_pool, plan_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if existing.business_id != business_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if matches!(
+        existing.status.as_str(),
+        "active" | "paused" | "triggered" | "claimable" | "completed"
+    ) {
+        return StatusCode::CONFLICT.into_response();
+    }
+
+    if !valid_business_succession_payload(&payload) {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    if payload.get("triggerSettings").is_some() {
+        let trigger_result =
+            crate::succession_validation::TriggerConfigService::validate(&payload, true);
+        if !trigger_result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "errors": trigger_result.errors
+                })),
+            )
+                .into_response();
+        }
+    }
+    if payload.get("allocations").is_some() {
+        let assets = match sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, name FROM business_assets WHERE business_id = $1 AND removed_at IS NULL",
+        )
+        .bind(business_id)
+        .fetch_all(&state.db_pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let successor_ids =
+            match crate::succession_plans::SuccessionPlanRepository::list_successors(
+                &state.db_pool,
+                plan_id,
+            )
+            .await
+            {
+                Ok(rows) => rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        let available = assets
+            .into_iter()
+            .map(|(id, name)| crate::succession_validation::AvailableAsset {
+                id,
+                name,
+                quantity: None,
+            })
+            .collect::<Vec<_>>();
+        let result = crate::succession_validation::AllocationValidator::validate(
+            &payload,
+            &available,
+            &successor_ids,
+        );
+        if !result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"status":"error","errors":result.errors})),
+            )
+                .into_response();
+        }
+    }
+    let trigger_config = payload
+        .get("triggerSettings")
+        .or_else(|| payload.get("trigger"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let updated = crate::succession_plans::SuccessionPlanRepository::update_draft(
+        &state.db_pool,
+        plan_id,
+        &wallet,
+        payload.clone(),
+        trigger_config,
+    )
+    .await;
+    match updated {
+        Ok(Some(mut plan)) => {
+            if let Some(requested_status) =
+                payload.get("status").and_then(serde_json::Value::as_str)
+            {
+                if matches!(requested_status, "submitted" | "cancelled") {
+                    match crate::succession_plans::SuccessionPlanRepository::set_status(
+                        &state.db_pool,
+                        plan_id,
+                        requested_status,
+                    )
+                    .await
+                    {
+                        Ok(Some(updated_plan)) => plan = updated_plan,
+                        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                } else if requested_status != "draft" {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                }
+            }
+            if let Some(rows) = payload
+                .get("allocations")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut allocations = Vec::new();
+                for row in rows {
+                    let Some(asset_id) = row
+                        .get("assetId")
+                        .or_else(|| row.get("asset_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                    else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    let Some(successor_id) = row
+                        .get("successorId")
+                        .or_else(|| row.get("successor_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                    else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    if let Some(percentage) =
+                        row.get("percentage").and_then(serde_json::Value::as_str)
+                    {
+                        let Some(bps) =
+                            crate::succession_validation::percentage_to_basis_points(percentage)
+                        else {
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        };
+                        allocations.push(crate::succession_plans::SuccessionAllocationInput {
+                            asset_id,
+                            successor_id,
+                            allocation_type: "percentage".into(),
+                            basis_points: Some(bps),
+                            quantity: None,
+                        });
+                    } else if let Some(quantity) = row
+                        .get("quantity")
+                        .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+                    {
+                        allocations.push(crate::succession_plans::SuccessionAllocationInput {
+                            asset_id,
+                            successor_id,
+                            allocation_type: "quantity".into(),
+                            basis_points: None,
+                            quantity: Some(quantity),
+                        });
+                    }
+                }
+                if crate::succession_plans::SuccessionPlanRepository::replace_allocations(
+                    &state.db_pool,
+                    plan_id,
+                    &allocations,
+                )
+                .await
+                .is_err()
+                {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+            Json(serde_json::json!({"status":"ok","data":plan})).into_response()
+        }
+        Ok(None) => StatusCode::CONFLICT.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2025,62 +1691,63 @@ async fn create_business_succession_plan(
     if !valid_business_succession_payload(&payload) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
-    let Some(asset_ids) = succession_asset_ids(&payload, business_id) else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    match store_business_succession_plan(&state, &wallet, business_id, &asset_ids, &payload).await {
-        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
-        Ok(Err(ineligible)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({
-                "error": "Some assets cannot be included in this plan",
-                "ineligible_assets": ineligible,
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            error!(business_id = %business_id, error = %e, "Failed to store succession plan");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    if payload.get("triggerSettings").is_some() || payload.get("trigger").is_some() {
+        let trigger_result =
+            crate::succession_validation::TriggerConfigService::validate(&payload, true);
+        if !trigger_result.valid {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "status": "error",
+                    "errors": trigger_result.errors
+                })),
+            )
+                .into_response();
         }
     }
-}
-
-/// Stores the plan, or returns the assets that make it unacceptable.
-async fn store_business_succession_plan(
-    state: &AppState,
-    wallet: &str,
-    business_id: Uuid,
-    asset_ids: &[Uuid],
-    configuration: &serde_json::Value,
-) -> Result<Result<Uuid, Vec<business_assets::IneligibleAsset>>, sqlx::Error> {
-    let mut tx = state.db_pool.begin().await?;
-    let ineligible =
-        business_assets::lock_and_find_ineligible(&mut tx, business_id, asset_ids).await?;
-    if !ineligible.is_empty() {
-        return Ok(Err(ineligible));
+    for value in payload
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .expect("validated assets")
+    {
+        let Some(asset_id) = value.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        };
+        let eligible: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM business_assets a WHERE a.id = $1 AND a.business_id = $2 AND a.removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_asset_plans ap JOIN plans p ON p.id = ap.plan_id WHERE ap.asset_id = a.id AND lower(p.status) NOT IN ('paid_out', 'deactivated', 'cancelled')))")
+            .bind(asset_id).bind(business_id).fetch_one(&state.db_pool).await {
+            Ok(value) => value, Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        if !eligible {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
     }
-    let id = sqlx::query_scalar("INSERT INTO business_succession_plans(owner_wallet, business_id, configuration) VALUES($1, $2, $3) RETURNING id")
-        .bind(wallet).bind(business_id).bind(configuration).fetch_one(&mut *tx).await?;
-    // Invitations and their status hang off these rows.
-    for successor in configuration["successors"].as_array().into_iter().flatten() {
-        let text = |key: &str| successor[key].as_str().unwrap_or_default().trim();
-        sqlx::query(
-            "WITH successor AS ( \
-                INSERT INTO business_succession_successors(business_id, plan_id, name, email, wallet_address, relationship, allocation_bps) \
-                VALUES ($1, $2, $3, lower($4), NULLIF($5, ''), $6, $7) RETURNING id) \
-             INSERT INTO business_succession_history(plan_id, successor_id, actor_wallet, action) \
-             SELECT $2, id, $8, 'created' FROM successor",
+    let requested_status = payload
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("submitted");
+    if !matches!(requested_status, "draft" | "submitted") {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    let create_result = if requested_status == "draft" {
+        crate::succession_plans::SuccessionPlanRepository::create_draft(
+            &state.db_pool,
+            &wallet,
+            business_id,
+            payload.clone(),
         )
-        .bind(business_id)
-        .bind(id)
-        .bind(text("name"))
-        .bind(text("email"))
-        .bind(text("wallet"))
-        .bind(text("relationship"))
-        .bind(successor["allocation"].as_i64().unwrap_or_default() as i32 * 100)
-        .bind(wallet)
-        .execute(&mut *tx)
-        .await?;
+        .await
+    } else {
+        crate::succession_plans::SuccessionPlanRepository::create(
+            &state.db_pool,
+            &wallet,
+            business_id,
+            payload.clone(),
+        )
+        .await
+    };
+    match create_result {
+        Ok(plan) => Json(serde_json::json!({"id": plan.id, "status": plan.status})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     tx.commit().await?;
     Ok(Ok(id))
